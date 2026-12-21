@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Meowlix FreeGP 自动续期（Cookie 注入 + 自动刷新版）
+Meowlix FreeGP 自动续期（Cookie 自动刷新 + TG 截图推送版）
 - 优先使用 Cookie 登录，跳过 Turnstile
-- 冷却期（如 7d 2h Renew now）识别为未到时间，正常退出 exit 0
+- 冷却期（如 7d 1h Renew now）识别为未到时间，正常退出 exit 0
 - 每次运行后保存 state.json 并提取最新 Cookie 供 Workflow 自动更新 Secret
+- 关键节点自动将截图上传推送到 Telegram
 """
 
 from __future__ import annotations
@@ -40,15 +41,24 @@ NEW_COOKIE_FILE = "new_cookie.txt"
 
 
 # ---------- 通知与截图 ----------
+def format_tg_detail(title: str, detail: str = "") -> str:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
+    text = (
+        f"🚀 Meowlix FreeGP 通知\n\n"
+        f"{title}\n"
+        f"🖥️ 服务器: {SERVER_ID}\n"
+        f"⏱️ 时间: {ts}"
+    )
+    if detail:
+        text += f"\n{detail}"
+    return text
+
+
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
         return
-    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
-    text = (
-        f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n"
-        f"🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
-    )
+    text = format_tg_detail(f"{icon} {title}", detail)
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -56,17 +66,39 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
             timeout=15,
         )
         if r.status_code != 200:
-            print(f"⚠️ TG 推送失败: {r.text[:200]}")
+            print(f"⚠️ TG 文本推送失败: {r.text[:200]}")
     except Exception as e:
-        print(f"⚠️ TG 异常: {e}")
+        print(f"⚠️ TG 文本异常: {e}")
 
 
-async def shot(page: Page, name: str, push: bool = False) -> None:
+def send_tg_photo(path: str, caption: str = "") -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID or not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                data={
+                    "chat_id": TG_CHAT_ID,
+                    "caption": (caption or path)[:1024],
+                },
+                files={"photo": f},
+                timeout=60,
+            )
+        if r.status_code == 200:
+            print(f"📸 截图已推送到 TG: {path}")
+        else:
+            print(f"⚠️ TG 截图推送失败: {r.text[:200]}")
+    except Exception as e:
+        print(f"⚠️ TG 截图推送异常: {e}")
+
+
+async def shot(page: Page, name: str, caption: str = "", push: bool = False) -> None:
     try:
         await page.screenshot(path=name, full_page=False)
         print(f"📷 截图: {name}")
         if push:
-            send_tg("📸", f"截图已保存: {name}")
+            send_tg_photo(name, caption or f"📸 {name}")
     except Exception as e:
         print(f"⚠️ 截图失败 {name}: {e}")
 
@@ -183,7 +215,7 @@ async def verify_login(page: Page) -> bool:
 
 # ---------- 冷却期识别 ----------
 def is_cooldown_text(text: str) -> bool:
-    """识别未到续期时间的倒计时文案，如 '7d 2h Renew now'、'Renew in 2 days'"""
+    """识别未到续期时间的倒计时文案，如 '7d 1h Renew now'、'Renew in 2 days'"""
     if not text:
         return False
     t = text.lower()
@@ -286,6 +318,12 @@ async def do_renew(page: Page) -> bool:
 
     if "/auth/login" in page.url.lower():
         print("❌ 会话已过期，无法续期")
+        await shot(
+            page,
+            "renew_session_expired.png",
+            caption=format_tg_detail("❌ 会话已过期", "无法进入概览页，请更新 Cookie"),
+            push=True,
+        )
         return False
 
     await shot(page, "renew_before.png")
@@ -299,8 +337,12 @@ async def do_renew(page: Page) -> bool:
 
     if not info or not info.get("count"):
         print("ℹ️ 未找到 Renew 按钮，当前无需续期或尚未开放")
-        send_tg("ℹ️", "未找到续期按钮", f"服务器 {SERVER_ID}")
-        await shot(page, "renew_no_button.png")
+        await shot(
+            page,
+            "renew_no_button.png",
+            caption=format_tg_detail("ℹ️ 未找到续期按钮", f"服务器 {SERVER_ID}"),
+            push=True,
+        )
         return True
 
     items = info.get("items") or []
@@ -313,17 +355,26 @@ async def do_renew(page: Page) -> bool:
         if not is_cooldown_text(x.get("text", "")) and not x.get("disabled")
     ]
 
-    # 冷却期 / 禁用：未到续期时间，正常退出
+    # 冷却期 / 禁用：未到续期时间，正常退出并推送带图通知
     if cooldown_items and not actionable_items:
         txt = cooldown_items[0].get("text", "")
         print(f"⏳ 未到续期时间（冷却中）: {txt}，正常结束")
-        send_tg("⏳", "未到续期时间", f"当前按钮: {txt}")
-        await shot(page, "renew_cooldown.png")
+        await shot(
+            page,
+            "renew_cooldown.png",
+            caption=format_tg_detail("⏳ 未到续期时间", f"当前按钮: {txt}"),
+            push=True,
+        )
         return True
 
     if not actionable_items:
         print(f"⏳ 续期按钮不可用: {items}")
-        send_tg("⏳", "续期按钮不可用", str(items)[:200])
+        await shot(
+            page,
+            "renew_disabled.png",
+            caption=format_tg_detail("⏳ 续期按钮不可用", str(items)[:200]),
+            push=True,
+        )
         return True
 
     print("🖱️ 点击 Renew 按钮...")
@@ -332,6 +383,12 @@ async def do_renew(page: Page) -> bool:
 
     if not clicked or not clicked.get("clicked"):
         print("⚠️ 未能点击 Renew 按钮，可能已进入冷却或状态已变化")
+        await shot(
+            page,
+            "renew_click_fail.png",
+            caption=format_tg_detail("⚠️ 未能点击 Renew 按钮", "可能已进入冷却或状态变化"),
+            push=True,
+        )
         return True
 
     await asyncio.sleep(2.5)
@@ -346,7 +403,6 @@ async def do_renew(page: Page) -> bool:
         await asyncio.sleep(0.5)
 
     await asyncio.sleep(5)
-    await shot(page, "renew_after.png")
 
     # 检查成功文案
     page_text = (
@@ -358,7 +414,12 @@ async def do_renew(page: Page) -> bool:
     ]
     if any(kw in page_text for kw in success_keywords):
         print("✅ 检测到续期成功提示")
-        send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期")
+        await shot(
+            page,
+            "renew_after.png",
+            caption=format_tg_detail("✅ 续期成功", f"服务器 {SERVER_ID} 已续期"),
+            push=True,
+        )
         return True
 
     # 二次校验：按钮是否变成冷却倒计时或重新禁用
@@ -371,20 +432,30 @@ async def do_renew(page: Page) -> bool:
             for x in after_items
         ):
             print("✅ Renew 按钮已进入冷却/禁用，续期成功")
-            send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已进入新周期")
+            await shot(
+                page,
+                "renew_after.png",
+                caption=format_tg_detail("✅ 续期成功", f"服务器 {SERVER_ID} 已进入新周期"),
+                push=True,
+            )
             return True
     except Exception:
         pass
 
     print("⚠️ 未检测到明确成功提示，但流程已执行")
-    send_tg("⚠️", "续期结果待确认", f"服务器 {SERVER_ID} 已执行点击，请手动检查")
+    await shot(
+        page,
+        "renew_after.png",
+        caption=format_tg_detail("⚠️ 续期结果待确认", f"服务器 {SERVER_ID} 已点击，请手动检查"),
+        push=True,
+    )
     return True
 
 
 # ---------- 主流程 ----------
 async def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (Cookie 自动刷新版)")
+    print("  Meowlix FreeGP Auto Renew (Cookie 自动刷新 + TG 截图版)")
     print("#" * 36)
 
     if not COOKIE_VALUE and not os.path.isfile(STATE_FILE):
@@ -431,8 +502,12 @@ async def main() -> None:
             # 2. 验证登录态
             if not await verify_login(page):
                 print("❌ Cookie 无效或已过期，终止执行")
-                await shot(page, "cookie_invalid.png", push=True)
-                send_tg("❌", "Cookie 无效", f"请重新获取 {COOKIE_NAME}")
+                await shot(
+                    page,
+                    "cookie_invalid.png",
+                    caption=format_tg_detail("❌ Cookie 无效", f"请重新获取 {COOKIE_NAME}"),
+                    push=True,
+                )
                 raise SystemExit(1)
 
             # 3. 执行续期（冷却期会返回 True 正常退出）
@@ -446,8 +521,12 @@ async def main() -> None:
             raise
         except Exception as e:
             print(f"\n❌ 异常: {e}")
-            await shot(page, "error.png", push=True)
-            send_tg("❌", "脚本异常", str(e)[:200])
+            await shot(
+                page,
+                "error.png",
+                caption=format_tg_detail("❌ 脚本异常", str(e)[:200]),
+                push=True,
+            )
             raise SystemExit(1)
         finally:
             # 无论成功还是未到时间，都保存并提取最新 Cookie
