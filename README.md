@@ -1,30 +1,33 @@
-🚀 Meowlix FreeGP 自动续期脚本 (GitHub Actions)
-自动登录并完成 Meowlix FreeGP 面板的服务器续期任务。针对 GitHub Actions 数据中心 IP 难以通过 Cloudflare Turnstile 的问题，本项目采用 Cookie 会话注入 + Patchright 持久化上下文 + 自动刷新 Secret + Telegram 截图通知 的稳定方案。
+# 🚀 Meowlix FreeGP 自动续期脚本 (GitHub Actions)
 
-✨ 功能特性
-🍪 Cookie 免登录（绕过 Turnstile）：优先注入 SGSESSION Cookie 直接进入面板，不再受机房 IP 过盾失败困扰。
+自动登录并完成 [Meowlix FreeGP](https://freegp.meowlix.cc) 面板的服务器续期任务。针对 GitHub Actions 数据中心 IP 难以通过 Cloudflare Turnstile 的问题，本项目采用 **Cookie 会话注入 + Patchright 持久化上下文 + 自动刷新 Secret + Telegram 截图通知** 的稳定方案。
 
-🔄 Cookie 自动刷新回写：每次运行后自动保存 state.json 并提取最新 Cookie 到 new_cookie.txt，通过 GH_PAT 自动更新仓库 Secret COOKIE_VALUE。
+---
 
-⏳ 冷却期精准识别：自动识别 7d 1h Renew now 等未到续期窗口的倒计时文案，视为正常跳过（退出码 0），不报错、不误点。
+## ✨ 功能特性
 
-🎯 续期结果双重校验：精确匹配可用的 Renew 按钮，处理确认弹窗 / Add N days，并通过成功文案与按钮重新冷却状态双重验证。
+- **🍪 Cookie 免登录（绕过 Turnstile）**：优先注入 `SGSESSION` Cookie 直接进入面板，不再受机房 IP 过盾失败困扰。
+- **🔄 Cookie 自动刷新回写**：每次运行后自动保存 `state.json` 并提取最新 Cookie 到 `new_cookie.txt`，通过 `GH_PAT` 自动更新仓库 Secret `COOKIE_VALUE`。
+- **⏳ 冷却期精准识别**：自动识别 `7d 1h Renew now` 等未到续期窗口的倒计时文案，视为正常跳过（退出码 `0`），不报错、不误点。
+- **🎯 续期结果双重校验**：精确匹配可用的 `Renew` 按钮，处理确认弹窗 / `Add N days`，并通过成功文案与按钮重新冷却状态双重验证。
+- **📸 Telegram 图文通知**：关键节点（冷却中、续期成功、Cookie 失效、脚本异常）自动截图并上传至 Telegram（`sendPhoto`）。
+- **🧹 自动清理旧记录**：Workflow 每次执行后自动删除历史运行，仅保留最近 **5 次** 运行记录与产物用于对比。
+- **🖥️ 虚拟显示与依赖修复**：内置常驻 `Xvfb` 显示服务；自动清理失效的微软 APT 源（避免 `403 Forbidden`）。
 
-📸 Telegram 图文通知：关键节点（冷却中、续期成功、Cookie 失效、脚本异常）自动截图并上传至 Telegram（sendPhoto）。
+---
 
-🧹 自动清理旧记录：Workflow 每次执行后自动删除历史运行，仅保留最近 5 次 运行记录与产物用于对比。
+## 📂 项目结构
 
-🖥️ 虚拟显示与依赖修复：内置常驻 Xvfb 显示服务；自动清理失效的微软 APT 源（避免 403 Forbidden）。
-
-📂 项目结构
-text
+```text
 .
 ├── app.py                          # 自动续期主脚本
+├── requirements.txt                # Python 依赖
 ├── .github/
 │   └── workflows/
 │       └── renew.yml               # GitHub Actions 工作流
 └── README.md
-🔑 配置 Secrets
+
+##🔑 配置 Secrets
 进入 GitHub 仓库的 Settings → Secrets and variables → Actions，添加以下 Secrets：
 
 Secret 名称	是否必填	说明
@@ -113,3 +116,20 @@ TG 未收到截图	未配置 TG_BOT_TOKEN/TG_CHAT_ID 或 Bot 未启动会话	确
 COOKIE_VALUE 与 GH_PAT 等同于账户与仓库写权限凭证，务必仅保存在 GitHub Secrets 中，切勿硬编码或提交至代码仓库。
 
 工作流日志已对 Cookie 值做脱敏/长度输出，不会明文打印完整 Token。
+
+text
+
+---
+
+### 📦 快速创建本地文件并上传
+
+你也可以在本地建一个空目录，依次创建上述 4 个文件，然后执行：
+
+```bash
+git init
+git add .
+git commit -m "init meowlix freegp auto renew"
+git branch -M main
+git remote add origin https://github.com/<你的用户名>/<仓库名>.git
+git push -u origin main
+首次推送后进入仓库 Settings → Secrets and variables → Actions 填好 SERVER_ID、COOKIE_NAME、COOKIE_VALUE 即可手动触发测试。
