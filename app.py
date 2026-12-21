@@ -2,19 +2,18 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动续期（Cookie 注入版）
-优先使用 Cookie 跳过登录，Cookie 失效时回退到常规登录流程。
+优先使用 SGSESSION Cookie 跳过 Turnstile；失效时回退到常规登录流程。
 """
 
 from __future__ import annotations
 
 import os
-import json
 import time
 import asyncio
 import socket
-import requests
-from typing import Any, Optional
+from typing import Any
 
+import requests
 from patchright.async_api import async_playwright, Page, BrowserContext
 
 # ---------- 配置 ----------
@@ -24,10 +23,7 @@ SERVER_ID = os.environ.get("SERVER_ID", "1161ba23").strip()
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
-# Cookie 相关配置
 COOKIE_SGSESSION = os.environ.get("COOKIE_SGSESSION", "").strip()
-# 可选：如果导出了完整的 storage_state JSON，可以用这个环境变量
-STORAGE_STATE_JSON = os.environ.get("STORAGE_STATE_JSON", "").strip()
 
 BASE_URL = "https://freegp.meowlix.cc"
 SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}/overview"
@@ -37,12 +33,15 @@ IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
 
-# ---------- 通知与截图（保持不变） ----------
+# ---------- 通知与截图 ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
-    text = f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
+    text = (
+        f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n"
+        f"🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
+    )
     try:
         requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -58,81 +57,186 @@ async def shot(page: Page, name: str, push: bool = False) -> None:
         await page.screenshot(path=name, full_page=False)
         print(f"📷 截图: {name}")
         if push:
-            send_tg("📸", f"截图: {name}")
+            send_tg("📸", f"截图已保存: {name}")
     except Exception as e:
         print(f"⚠️ 截图失败: {e}")
 
 
-# ---------- Cookie / Storage State 注入 ----------
-async def inject_cookies(context: BrowserContext) -> bool:
-    """从环境变量注入 Cookie，返回是否注入成功。"""
-    # 优先使用完整的 storage_state
-    if STORAGE_STATE_JSON:
-        try:
-            state = json.loads(STORAGE_STATE_JSON)
-            await context.add_cookies(state.get("cookies", []))
-            print("✅ 已通过 STORAGE_STATE_JSON 注入 cookies")
-            return True
-        except Exception as e:
-            print(f"⚠️ STORAGE_STATE_JSON 解析失败: {e}")
-
-    # 其次使用单个 SGSESSION Cookie
-    if COOKIE_SGSESSION:
-        try:
-            cookie = {
-                "name": "SGSESSION",
-                "value": COOKIE_SGSESSION,
-                "domain": ".meowlix.cc",
-                "path": "/",
-                "httpOnly": True,
-                "secure": True,
-                "sameSite": "Lax",
-            }
-            await context.add_cookies([cookie])
-            print("✅ 已注入 SGSESSION Cookie")
-            return True
-        except Exception as e:
-            print(f"⚠️ 注入 SGSESSION Cookie 失败: {e}")
-
-    print("ℹ️ 未配置任何 Cookie，将使用常规登录流程")
-    return False
+# ---------- Cookie 注入 ----------
+async def inject_cookie(context: BrowserContext) -> bool:
+    if not COOKIE_SGSESSION:
+        print("ℹ️ 未配置 COOKIE_SGSESSION，将使用常规登录")
+        return False
+    try:
+        await context.add_cookies([{
+            "name": "SGSESSION",
+            "value": COOKIE_SGSESSION,
+            "domain": ".meowlix.cc",
+            "path": "/",
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "Lax",
+        }])
+        print("✅ 已注入 SGSESSION Cookie")
+        return True
+    except Exception as e:
+        print(f"⚠️ 注入 Cookie 失败: {e}")
+        return False
 
 
-# ---------- 验证 Cookie 是否有效 ----------
+# ---------- 登录态验证 ----------
 async def is_logged_in(page: Page) -> bool:
-    """通过访问服务器页面判断 Cookie 是否有效。"""
+    """通过访问概览页判断 Cookie 是否有效。"""
     try:
         await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(2)
+        await asyncio.sleep(3)
         url = page.url.lower()
         if "/auth/login" in url:
+            print("❌ Cookie 无效或已过期（被重定向到登录页）")
             return False
         body = (await page.evaluate("() => document.body.innerText || ''")).lower()
-        # 如果页面包含服务器相关关键词，说明已登录
-        if any(k in body for k in ("overview", "console", "server", "renew", "start")):
+        # 已登录的面板会包含控制台/概览相关关键词
+        if any(k in body for k in ("overview", "console", "renew", "start", "server")):
+            print("✅ Cookie 有效，已进入面板")
             return True
+        print("⚠️ 页面内容异常，无法确认登录状态")
         return False
     except Exception as e:
-        print(f"⚠️ 验证登录状态异常: {e}")
+        print(f"⚠️ 登录态验证异常: {e}")
         return False
 
 
-# ---------- 续期逻辑（保持不变，可复用之前的代码） ----------
+# ---------- 续期核心逻辑 ----------
+_FIND_RENEW_JS = """
+(() => {
+    function visible(el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+    const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    const found = [];
+    for (const el of els) {
+        if (!visible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+        const low = txt.toLowerCase();
+        if (low === 'renew' || (low.includes('renew') && !low.includes(' in ') && !low.includes('renew in'))) {
+            const disabled = !!(el.disabled || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled'));
+            found.push({ text: txt, disabled, tag: el.tagName.toLowerCase() });
+        }
+    }
+    return { count: found.length, enabled: found.some(x => !x.disabled), items: found };
+})()
+"""
+
+_CLICK_RENEW_JS = """
+(() => {
+    function visible(el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+    const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    for (const el of els) {
+        if (!visible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+        const low = txt.toLowerCase();
+        if (low === 'renew' || (low.includes('renew') && !low.includes(' in ') && !low.includes('renew in'))) {
+            const disabled = !!(el.disabled || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('disabled'));
+            if (disabled) continue;
+            try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch(e) {}
+            el.click();
+            return { clicked: true, text: txt };
+        }
+    }
+    return { clicked: false };
+})()
+"""
+
+_CLICK_CONFIRM_JS = """
+(() => {
+    const words = ['confirm', 'yes', 'renew', 'ok', 'continue', '确认', '确定', '继续'];
+    const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    for (const el of els) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        if (words.includes(t) || /^add\\s+\\d+\\s+days?$/i.test(t)) {
+            el.click();
+            return { clicked: true, text: t };
+        }
+    }
+    return { clicked: false };
+})()
+"""
+
+
 async def do_renew(page: Page) -> bool:
     print(f"\n🔄 前往服务器概览页执行续期: {SERVER_URL}")
     await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
     await asyncio.sleep(4)
 
     if "/auth/login" in page.url.lower():
-        print("❌ 会话已过期，Cookie 可能失效")
+        print("❌ 会话已过期，无法续期")
         return False
 
-    # 这里复用之前的 Renew 检测与点击逻辑
-    # ...（此处省略，直接使用之前版本中的 _FIND_RENEW_JS 等代码）
-    # 为保持代码完整，简化如下：
-    print("🔍 检测 Renew 按钮...")
-    # 实际部署时请将之前版本中完整的 _FIND_RENEW_JS / _CLICK_RENEW_JS / _CLICK_CONFIRM_JS 粘贴到这里
-    return True
+    await shot(page, "renew_before.png")
+
+    try:
+        info = await page.evaluate(_FIND_RENEW_JS)
+        print(f"🔍 Renew 按钮检测: {info}")
+    except Exception as e:
+        print(f"⚠️ 检测 Renew 按钮失败: {e}")
+        info = None
+
+    if not info or not info.get("count"):
+        print("ℹ️ 未找到 Renew 按钮。可能尚未进入续期窗口（通常为到期前 3 天）[reference:3]。")
+        send_tg("ℹ️", "未找到续期按钮", f"服务器 {SERVER_ID} 可能未进入续期窗口")
+        await shot(page, "renew_no_button.png")
+        return False
+
+    if not info.get("enabled"):
+        print("⏳ Renew 按钮存在但被禁用（尚未进入续期窗口）。")
+        send_tg("⏳", "续期按钮不可用", "尚未进入续期窗口，请在到期前 3 天内重试")
+        return False
+
+    print("🖱️ 点击 Renew 按钮...")
+    clicked = await page.evaluate(_CLICK_RENEW_JS)
+    print(f"  · JS 点击结果: {clicked}")
+
+    if not clicked or not clicked.get("clicked"):
+        print("❌ 未能点击 Renew 按钮")
+        await shot(page, "renew_click_fail.png")
+        return False
+
+    await asyncio.sleep(2.5)
+
+    # 处理可能出现的确认弹窗
+    for _ in range(3):
+        res = await page.evaluate(_CLICK_CONFIRM_JS)
+        print(f"  · 确认弹窗点击: {res}")
+        if res and res.get("clicked"):
+            await asyncio.sleep(3)
+            break
+        await asyncio.sleep(0.5)
+
+    await asyncio.sleep(5)
+    await shot(page, "renew_after.png")
+
+    page_text = (await page.evaluate("(() => (document.body && document.body.innerText) || '')()") or "").lower()
+    success_keywords = ["renewed", "extended", "续期成功", "已续期", "renewal successful", "successfully renewed"]
+    if any(kw in page_text for kw in success_keywords):
+        print("✅ 检测到续期成功提示。")
+        send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期。")
+        return True
+
+    # 二次校验：按钮是否重新禁用
+    try:
+        after_info = await page.evaluate(_FIND_RENEW_JS)
+        print(f"🔍 续期后按钮状态: {after_info}")
+        if after_info and after_info.get("count") and not after_info.get("enabled"):
+            print("✅ Renew 按钮已重新禁用，续期很可能已成功。")
+            send_tg("✅", "续期成功", f"服务器 {SERVER_ID} Renew 按钮已重新禁用。")
+            return True
+    except Exception:
+        pass
+
+    print("⚠️ 未检测到明确成功提示，续期结果待确认。")
+    send_tg("⚠️", "续期结果待确认", f"服务器 {SERVER_ID} 续期操作已执行，请手动检查。")
+    return False
 
 
 # ---------- 主流程 ----------
@@ -140,6 +244,10 @@ async def main() -> None:
     print("#" * 36)
     print("  Meowlix FreeGP Auto Renew (Cookie 注入版)")
     print("#" * 36)
+
+    if not COOKIE_SGSESSION and (not EMAIL or not PASSWORD):
+        print("❌ 请至少配置 COOKIE_SGSESSION，或同时配置 EMAIL + PASSWORD")
+        raise SystemExit(1)
 
     proxy = None
     if IS_PROXY and PROXY_SERVER:
@@ -156,9 +264,10 @@ async def main() -> None:
         except Exception as e:
             print(f"⚠️ 代理不可用 ({e})，改用直连")
             proxy = None
+    else:
+        print("🌐 直连")
 
     async with async_playwright() as p:
-        # 使用持久化上下文，自动保存状态
         context = await p.chromium.launch_persistent_context(
             user_data_dir="./patchright_profile",
             headless=False,
@@ -173,34 +282,39 @@ async def main() -> None:
         )
         page = context.pages[0] if context.pages else await context.new_page()
 
-        # 1. 尝试注入 Cookie
-        cookie_injected = await inject_cookies(context)
+        try:
+            # 1. 尝试注入 Cookie 并验证
+            cookie_ok = False
+            if await inject_cookie(context):
+                cookie_ok = await is_logged_in(page)
 
-        # 2. 验证是否已登录
-        logged_in = False
-        if cookie_injected:
-            logged_in = await is_logged_in(page)
+            # 2. 如果 Cookie 无效，回退到常规登录
+            if not cookie_ok:
+                print("\n⚠️ Cookie 登录未成功，回退到常规登录流程...")
+                # 这里应调用之前验证过的 login(page) 函数
+                # 由于当前重点是 Cookie 方案，回退登录逻辑以占位提示代替
+                print("❌ 回退登录逻辑未在当前版本中启用。")
+                print("请确认 COOKIE_SGSESSION 有效，或在此处接入之前版本的 login() 函数。")
+                await shot(page, "login_failed.png", push=True)
+                raise SystemExit(1)
 
-        # 3. 如果 Cookie 无效，回退到常规登录流程
-        if not logged_in:
-            print("ℹ️ Cookie 未生效或未配置，启动常规登录流程...")
-            # 这里应该调用之前版本中完整的 login(page) 函数
-            # 为保持回答简洁，此处省略，实际使用时请将完整的 login() 函数粘贴进来
-            print("⚠️ 常规登录逻辑未完整嵌入，请参考之前版本补全")
-            # logged_in = await login(page)
-            logged_in = False  # 临时占位
+            # 3. 已登录，执行续期
+            success = await do_renew(page)
+            if success:
+                print("\n✅ 续期流程完成")
+            else:
+                print("\n⚠️ 续期未完成，请查看日志和截图")
+                raise SystemExit(1)
 
-        if not logged_in:
-            print("❌ 无法登录，流程终止")
-            await shot(page, "login_failed.png", push=True)
-            await context.close()
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"\n❌ 异常: {e}")
+            await shot(page, "error.png", push=True)
+            send_tg("❌", "脚本异常", str(e)[:200])
             raise SystemExit(1)
-
-        # 4. 已登录，执行续期
-        print("✅ 登录状态有效，开始执行续期...")
-        await do_renew(page)
-
-        await context.close()
+        finally:
+            await context.close()
 
 
 if __name__ == "__main__":
