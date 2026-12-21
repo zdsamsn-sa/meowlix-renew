@@ -29,6 +29,19 @@ jobs:
           playwright install chromium
           playwright install-deps
 
+      - name: 启动虚拟显示 (Xvfb)
+        run: |
+          nohup Xvfb :99 -screen 0 1920x1080x24 -ac -nolisten tcp > /tmp/xvfb.log 2>&1 &
+          echo "DISPLAY=:99" >> $GITHUB_ENV
+          # 等待 X socket 就绪
+          for i in {1..30}; do
+            if [ -S /tmp/.X11-unix/X99 ]; then
+              echo "✅ Xvfb 已在 :99 就绪"
+              break
+            fi
+            sleep 1
+          done
+
       - name: 代理（可选，失败则直连）
         continue-on-error: true
         env:
@@ -43,7 +56,6 @@ jobs:
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
           RC=$?
           set -e
-          # 只有本地 1081 真正在听才启用代理
           if ss -lnt 2>/dev/null | grep -q ':1081 ' || netstat -lnt 2>/dev/null | grep -q ':1081 '; then
             echo "代理端口 1081 可用"
             echo "IS_PROXY=true" >> $GITHUB_ENV
@@ -54,8 +66,7 @@ jobs:
           fi
 
       - name: 运行续期
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python app.py
+        run: python app.py
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
