@@ -2,18 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-过盾: Playwright + CDP (Chrome DevTools Protocol) 鼠标轨迹点击 Turnstile
-参考: katabump-renew / deflare 的 CDP 过盾模式
+过盾: Playwright + CDP 轨迹 + FrameLocator 穿透多层 iframe / Shadow DOM
 """
 
 from __future__ import annotations
 
 import os
 import time
-import json
 import math
 import socket
-import subprocess
 from typing import Optional
 
 import requests
@@ -32,6 +29,7 @@ LOGIN_URL = f"{BASE_URL}/auth/login"
 
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
+
 
 # ---------- Telegram 通知 ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
@@ -86,22 +84,17 @@ def shot(page: Page, name: str, caption: str = "", push: bool = True) -> str:
         return ""
 
 
-# ---------- CDP 鼠标轨迹点击 ----------
+# ---------- CDP 拟人化点击 ----------
 def cdp_human_click(page: Page, target_x: float, target_y: float, steps: int = 12) -> None:
-    """
-    通过 CDP 发送带贝塞尔曲线轨迹的鼠标移动 + 点击。
-    避免“瞬移点击”被 Turnstile 识别为机器人。
-    """
+    """通过 CDP 发送带轨迹的鼠标移动 + 点击，提升事件熵值"""
     cdp = page.context.new_cdp_session(page)
-    # 起点：目标附近的随机偏移
-    start_x = target_x - 120 - (hash(str(time.time())) % 80)
-    start_y = target_y - 60 - (hash(str(time.time())) % 40)
+    start_x = target_x - 100 - (int(time.time() * 1000) % 60)
+    start_y = target_y - 50 - (int(time.time() * 1000) % 35)
 
     for i in range(steps + 1):
         t = i / steps
-        # 贝塞尔曲线（控制点偏移）
         cx = start_x + (target_x - start_x) * t
-        cy = start_y + (target_y - start_y) * t + math.sin(t * math.pi) * 20
+        cy = start_y + (target_y - start_y) * t + math.sin(t * math.pi) * 15
         cdp.send("Input.dispatchMouseEvent", {
             "type": "mouseMoved",
             "x": round(cx, 1),
@@ -109,11 +102,9 @@ def cdp_human_click(page: Page, target_x: float, target_y: float, steps: int = 1
             "button": "none",
             "buttons": 0,
         })
-        time.sleep(0.025 + (hash(str(i)) % 15) * 0.002)
+        time.sleep(0.02)
 
-    # 悬停一下，模拟人类犹豫
-    time.sleep(0.12 + (hash(str(time.time())) % 80) * 0.001)
-
+    time.sleep(0.12)
     cdp.send("Input.dispatchMouseEvent", {
         "type": "mousePressed",
         "x": target_x,
@@ -122,7 +113,7 @@ def cdp_human_click(page: Page, target_x: float, target_y: float, steps: int = 1
         "buttons": 1,
         "clickCount": 1,
     })
-    time.sleep(0.08 + (hash(str(time.time())) % 50) * 0.001)
+    time.sleep(0.08)
     cdp.send("Input.dispatchMouseEvent", {
         "type": "mouseReleased",
         "x": target_x,
@@ -133,14 +124,24 @@ def cdp_human_click(page: Page, target_x: float, target_y: float, steps: int = 1
     })
 
 
-# ---------- Turnstile 检测与过盾 ----------
+# ---------- Turnstile 状态与求解 ----------
+_SOLVED_JS = """
+(() => {
+    const i = document.querySelector('input[name="cf-turnstile-response"]');
+    if (i && i.value && String(i.value).length > 20) return true;
+    const body = (document.body && document.body.innerText) || '';
+    if (body.includes('Success!')) return true;
+    return false;
+})()
+"""
+
 _EXISTS_JS = """
 (() => {
     if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
     if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
     const ifr = document.querySelectorAll('iframe');
-    for (let i = 0; i < ifr.length; i++) {
-        const s = ifr[i].src || '';
+    for (const f of ifr) {
+        const s = f.src || '';
         if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) return true;
     }
     const body = (document.body && document.body.innerText) || '';
@@ -148,134 +149,198 @@ _EXISTS_JS = """
 })()
 """
 
-_SOLVED_JS = """
-(() => {
-    const i = document.querySelector('input[name="cf-turnstile-response"]');
-    if (i && i.value && String(i.value).length > 20) return true;
-    const body = (document.body && document.body.innerText) || '';
-    if (body.includes('Success!')) return true;
-    const nodes = document.querySelectorAll('div, span, label, p');
-    for (const n of nodes) {
-        const t = (n.innerText || n.textContent || '').trim();
-        if (t === 'Success!' || t === 'Success') return true;
-    }
-    if (document.querySelector('[data-state="success"]')) return true;
-    return false;
-})()
-"""
-
-_SCROLL_TURNSTILE_JS = """
-(() => {
-    const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
-           || document.querySelector('iframe[src*="turnstile"]')
-           || document.querySelector('.cf-turnstile iframe')
-           || document.querySelector('.cf-turnstile')
-           || document.querySelector('[data-sitekey]');
-    if (f) {
-        try { f.scrollIntoView({block: 'center', inline: 'center'}); } catch(e) {}
-        return true;
-    }
-    return false;
-})()
-"""
-
-_GET_TURNSTILE_RECT_JS = """
-(() => {
-    function rectOf(el) {
-        const r = el.getBoundingClientRect();
-        return { left: r.left, top: r.top, width: r.width, height: r.height };
-    }
-    const iframes = document.querySelectorAll('iframe');
-    for (const f of iframes) {
-        const s = (f.src || '');
-        if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) {
-            return rectOf(f);
-        }
-    }
-    const widgets = document.querySelectorAll('.cf-turnstile, [data-sitekey]');
-    for (const w of widgets) {
-        return rectOf(w);
-    }
-    return null;
-})()
-"""
-
 
 def is_turnstile_present(page: Page) -> bool:
     try:
-        return bool(page.evaluate(_EXISTS_JS))
+        if page.evaluate(_EXISTS_JS):
+            return True
     except Exception:
-        return False
+        pass
+    for frame in page.frames:
+        if "challenges.cloudflare.com" in frame.url:
+            return True
+    return False
 
 
 def is_turnstile_solved(page: Page) -> bool:
     try:
-        return bool(page.evaluate(_SOLVED_JS))
+        if page.evaluate(_SOLVED_JS):
+            return True
     except Exception:
+        pass
+    for frame in page.frames:
+        try:
+            # 在 Turnstile 的 iframe 内检查成功状态或隐藏 token
+            if "challenges.cloudflare.com" in frame.url:
+                body = frame.evaluate("() => (document.body && document.body.innerText) || ''")
+                if "Success!" in body or "Success" in body:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _solve_via_frame_locator(page: Page) -> bool:
+    """方案 A：通过 FrameLocator 穿透嵌套 iframe + closed shadow root"""
+    print("  [A] 尝试 FrameLocator 穿透复选框...")
+    # 覆盖单层 iframe、双层嵌套 iframe、以及直接 checkbox
+    candidates = [
+        'iframe[src*="challenges.cloudflare.com"] >> input[type="checkbox"]',
+        'iframe[src*="challenges.cloudflare.com"] >> iframe >> input[type="checkbox"]',
+        'iframe[src*="challenges.cloudflare.com"] >> iframe >> label',
+        '[data-sitekey] iframe >> input[type="checkbox"]',
+    ]
+    for sel in candidates:
+        try:
+            loc = page.locator(sel).first
+            loc.wait_for(state="visible", timeout=3000)
+            loc.scroll_into_view_if_needed()
+            time.sleep(0.2)
+            loc.click(timeout=3000)
+            print(f"  ✅ 命中并点击: {sel}")
+            time.sleep(2.5)
+            return True
+        except Exception:
+            continue
+
+    # 遍历所有 challenges.cloudflare.com 子 frame
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in frame.url:
+            continue
+        for inner_sel in ['input[type="checkbox"]', 'label']:
+            try:
+                loc = frame.locator(inner_sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=3000)
+                    print(f"  ✅ 通过 frame 直接点击 {inner_sel}")
+                    time.sleep(2.5)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _get_widget_bbox(page: Page) -> Optional[dict]:
+    """定位 Turnstile 外层容器/iframe 的 bounding box"""
+    js = """
+    (() => {
+        const iframes = document.querySelectorAll('iframe');
+        for (const f of iframes) {
+            const s = f.src || '';
+            if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) {
+                const r = f.getBoundingClientRect();
+                if (r.width > 50 && r.height > 30) {
+                    return { left: r.left, top: r.top, width: r.width, height: r.height };
+                }
+            }
+        }
+        // 兜底：外层 widget 容器
+        const container = document.querySelector('.cf-turnstile, [data-sitekey]');
+        if (container) {
+            const r = container.getBoundingClientRect();
+            if (r.width > 50 && r.height > 30) {
+                return { left: r.left, top: r.top, width: r.width, height: r.height };
+            }
+        }
+        return null;
+    })()
+    """
+    try:
+        return page.evaluate(js)
+    except Exception:
+        return None
+
+
+def _solve_via_bbox(page: Page) -> bool:
+    """方案 B：通过 Playwright 的 bounding_box + 比例坐标点击"""
+    print("  [B] 尝试 iframe 外包容器 bounding-box 点击...")
+    try:
+        page.evaluate("""() => {
+            const el = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+                    || document.querySelector('.cf-turnstile');
+            if (el) el.scrollIntoView({ block: 'center', inline: 'center' });
+        }""")
+    except Exception:
+        pass
+    time.sleep(0.5)
+
+    bbox = _get_widget_bbox(page)
+    if not bbox:
+        print("  · 仍未获取到 bbox")
         return False
 
+    # 复选框位于 widget 左侧偏内，比例约为 width/9 或左侧 24~30px
+    click_x = bbox["left"] + max(24, bbox["width"] / 9)
+    click_y = bbox["top"] + bbox["height"] / 2
+    print(f"  · bbox={bbox}, 点击({click_x:.0f}, {click_y:.0f})")
 
-def handle_turnstile(page: Page, max_attempts: int = 8) -> bool:
-    """通过 CDP 鼠标轨迹点击 Turnstile 复选框。"""
-    print("🔍 处理 Cloudflare Turnstile (CDP 鼠标轨迹)...")
+    cdp_human_click(page, click_x, click_y)
+    time.sleep(2.5)
+    return True
+
+
+def _solve_via_solve_captcha(page: Page) -> bool:
+    """方案 C：SeleniumBase 集成接口兜底"""
+    print("  [C] 尝试 sb.solve_captcha() / 内置求解器...")
+    if hasattr(page, "solve_captcha"):
+        try:
+            page.solve_captcha()
+            time.sleep(2.5)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def handle_turnstile(page: Page, max_attempts: int = 6) -> bool:
+    """逐层尝试过盾：A(FrameLocator) → B(BBox点击) → C(内置求解器)"""
+    print("🔍 处理 Cloudflare Turnstile...")
     time.sleep(1.5)
 
     if not is_turnstile_present(page):
-        print("ℹ️ 无 Turnstile 控件")
+        print("ℹ️ 未检测到 Turnstile 标记")
         return True
     if is_turnstile_solved(page):
         print("✅ 进入时已通过")
         return True
 
-    # 滚动到控件位置并展开
-    try:
-        page.evaluate(_SCROLL_TURNSTILE_JS)
-    except Exception:
-        pass
-    time.sleep(0.6)
-
-    for attempt in range(max_attempts):
+    for attempt in range(1, max_attempts + 1):
         if is_turnstile_solved(page):
-            print(f"✅ Turnstile 已通过（第 {attempt} 次前检测到）")
+            print(f"✅ Turnstile 通过（第 {attempt} 轮前）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1}/{max_attempts} 次 CDP 轨迹点击...")
-        try:
-            page.evaluate(_SCROLL_TURNSTILE_JS)
-            rect = page.evaluate(_GET_TURNSTILE_RECT_JS)
-        except Exception:
-            rect = None
+        print(f"🖱️ 第 {attempt}/{max_attempts} 轮过盾...")
 
-        if not rect or rect.get("width", 0) < 10:
-            print("  · 未获取到 Turnstile 位置，等待异步加载...")
-            time.sleep(1.5)
-            continue
+        # 层 1：穿透嵌套 FrameLocator（最精准，优先使用）
+        if _solve_via_frame_locator(page):
+            for _ in range(10):
+                time.sleep(0.5)
+                if is_turnstile_solved(page):
+                    print("✅ FrameLocator 过盾成功")
+                    return True
 
-        # 复选框通常在 iframe/容器左侧
-        click_x = rect["left"] + 28
-        click_y = rect["top"] + rect["height"] / 2
-        print(f"  · 目标坐标: ({click_x:.0f}, {click_y:.0f})")
+        # 层 2：通过 Playwright 获取 iframe 的 bounding_box 后使用比例坐标点击
+        if _solve_via_bbox(page):
+            for _ in range(10):
+                time.sleep(0.5)
+                if is_turnstile_solved(page):
+                    print("✅ BBox 比例点击过盾成功")
+                    return True
 
-        try:
-            cdp_human_click(page, click_x, click_y)
-        except Exception as e:
-            print(f"  · CDP 点击异常: {e}")
-
-        # 等待 token / Success
-        for _ in range(16):
-            time.sleep(0.5)
+        # 层 3：后备求解器
+        if _solve_via_solve_captcha(page):
             if is_turnstile_solved(page):
-                print(f"✅ Turnstile 通过（第 {attempt + 1} 次）")
+                print("✅ 求解器过盾成功")
                 return True
 
-        if attempt in (2, 5):
-            shot(page, f"ts_round_{attempt + 1}.png", f"Turnstile 第{attempt + 1}轮", push=False)
+        if attempt in (2, 4):
+            shot(page, f"ts_round_{attempt}.png", f"Turnstile 第{attempt}轮", push=False)
 
-    print("❌ Turnstile 多轮 CDP 点击未通过")
+    print("❌ Turnstile 多轮尝试仍未通过")
     return is_turnstile_solved(page)
 
 
-# ---------- 登录表单填写 ----------
+# ---------- 表单填写与登录 ----------
 _FILL_JS = """
 ((email, password) => {
     const all = Array.from(document.querySelectorAll('input'));
@@ -290,8 +355,7 @@ _FILL_JS = """
             window.HTMLInputElement.prototype, 'value'
         ).set;
         el.focus();
-        if (setter) setter.call(el, val);
-        else el.value = val;
+        if (setter) setter.call(el, val); else el.value = val;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
@@ -321,9 +385,6 @@ _FILL_JS = """
 
 
 def fill_login_form(page: Page, email: str, password: str) -> bool:
-    if not email or not password:
-        print(f"❌ 环境变量为空 EMAIL={bool(email)} PASSWORD={bool(password)}")
-        return False
     try:
         result = page.evaluate(_FILL_JS, [email, password])
         print(f"📝 JS 填写: {result}")
@@ -333,33 +394,18 @@ def fill_login_form(page: Page, email: str, password: str) -> bool:
         print(f"⚠️ JS 填表异常: {e}")
 
     # Playwright 回退
-    for sel in [
-        'input[placeholder*="email" i]',
-        'input[placeholder*="Username" i]',
-        'input[type="email"]',
-        'input[type="text"]',
-        'input[name="username"]',
-        'input[name="email"]',
-    ]:
-        try:
-            el = page.locator(sel).first
-            if el.count() > 0:
-                el.click()
-                el.fill(email)
-                print(f"✅ 填写邮箱: {sel}")
-                break
-        except Exception:
-            continue
-
     try:
-        pwd = page.locator('input[type="password"]').first
-        if pwd.count() > 0:
-            pwd.click()
-            pwd.fill(password)
-            print("✅ 填写密码")
+        email_loc = page.locator('input[type="email"], input[type="text"], input[name="username"], input[name="email"]').first
+        if email_loc.count() > 0:
+            email_loc.click()
+            email_loc.fill(email)
+        pwd_loc = page.locator('input[type="password"]').first
+        if pwd_loc.count() > 0:
+            pwd_loc.click()
+            pwd_loc.fill(password)
             return True
     except Exception as e:
-        print(f"⚠️ 填密码异常: {e}")
+        print(f"⚠️ Playwright 填表异常: {e}")
     return False
 
 
@@ -380,13 +426,11 @@ def _click_sign_in(page: Page) -> None:
         pass
 
 
-# ---------- 登录流程 ----------
 def login(page: Page) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
     page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     time.sleep(4)
 
-    # 等待密码框
     for i in range(30):
         if page.locator('input[type="password"]').count() > 0:
             print(f"✅ 密码框出现（{i + 1}s）")
@@ -402,21 +446,16 @@ def login(page: Page) -> bool:
     print("✅ 已填账号密码")
     time.sleep(2)
 
-    # 过盾
     print("🛡️ 检查并处理 Turnstile...")
     if is_turnstile_present(page):
         if not handle_turnstile(page):
             shot(page, "login_turnstile_fail.png", "❌ 登录页 Turnstile 失败")
             return False
-    else:
-        print("ℹ️ 登录页当前无 Turnstile")
 
-    # 提交
     print("🖱️ 提交登录...")
     _click_sign_in(page)
     time.sleep(3)
 
-    # 提交后可能再次触发 Turnstile
     if is_turnstile_present(page) and not is_turnstile_solved(page):
         print("🔐 提交后再次出现 Turnstile，处理中...")
         if not handle_turnstile(page):
@@ -425,7 +464,6 @@ def login(page: Page) -> bool:
         _click_sign_in(page)
         time.sleep(2)
 
-    # 等待登录成功
     print("⏳ 等待登录成功...")
     for _ in range(30):
         time.sleep(1)
@@ -433,10 +471,8 @@ def login(page: Page) -> bool:
         body_text = page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''")
 
         if any(k in body_text for k in (
-            "invalid credentials",
-            "incorrect password",
-            "invalid email or password",
-            "these credentials do not match",
+            "invalid credentials", "incorrect password",
+            "invalid email or password", "these credentials do not match",
         )):
             print("❌ 账号或密码错误")
             shot(page, "login_bad.png", "❌ Invalid credentials")
@@ -461,7 +497,7 @@ def login(page: Page) -> bool:
     return False
 
 
-# ---------- 开机 ----------
+# ---------- 开机与续期 ----------
 _CLICK_START_JS = """
 (() => {
     const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
@@ -526,7 +562,6 @@ def check_and_power_on(page: Page) -> None:
     shot(page, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
-# ---------- 续期（精确匹配 Renew）----------
 _FIND_RENEW_JS = """
 (() => {
     function visible(el) {
@@ -641,13 +676,11 @@ def do_renew(page: Page) -> bool:
 
     time.sleep(2.5)
 
-    # 续期点击后可能触发 Turnstile
     if is_turnstile_present(page) and not is_turnstile_solved(page):
         print("🔐 续期点击后触发 Turnstile，处理中...")
         if not handle_turnstile(page):
             print("⚠️ 续期 Turnstile 未通过，但继续检查确认弹窗/结果")
 
-    # 处理确认弹窗
     for _ in range(2):
         res = page.evaluate(_CLICK_CONFIRM_JS)
         print(f"  · 确认弹窗点击: {res}")
@@ -669,7 +702,6 @@ def do_renew(page: Page) -> bool:
         send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期。")
         return True
 
-    # 二次检查：按钮是否重新禁用
     try:
         after_info = page.evaluate(_FIND_RENEW_JS)
         print(f"🔍 续期后按钮状态: {after_info}")
@@ -735,7 +767,6 @@ def main() -> None:
         )
         page: Page = context.new_page()
 
-        # 注入 stealth 脚本，隐藏自动化特征
         page.add_init_script("""
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };
