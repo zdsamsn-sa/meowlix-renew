@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-修复: patchright-turnstile 正确安装 + watch_turnstile 回调捕获
+过盾: Patchright + deflare + patchright-turnstile (Peak API) 兜底
 """
 
 from __future__ import annotations
@@ -197,7 +197,7 @@ async def _is_turnstile_present(page: Page) -> bool:
     return False
 
 
-# ---------- Turnstile 总处理（含求解器兜底） ----------
+# ---------- Turnstile 总处理 ----------
 async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
     print("🔍 处理 Cloudflare Turnstile...")
     await asyncio.sleep(1.5)
@@ -206,7 +206,6 @@ async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
         print("ℹ️ 页面未检测到 Turnstile")
         return await wait_for_turnstile_token(page, timeout=2)
 
-    # 先检查是否已有 token
     try:
         existing = await eval_page(page, _GET_TOKEN_JS)
         if existing and len(existing) > 20:
@@ -215,7 +214,7 @@ async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
     except Exception:
         pass
 
-    # 阶段 1：deflare 点击尝试（最多 2 轮）
+    # 阶段 1：deflare 点击尝试
     for attempt in range(1, 3):
         print(f"🛡️ [点击阶段] 第 {attempt}/2 轮...")
         try:
@@ -229,7 +228,7 @@ async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
             return token
         print(f"  · 点击后仍无 token")
 
-    # 阶段 2：使用 patchright-turnstile 求解器兜底
+    # 阶段 2：patchright-turnstile 求解器兜底
     if PEAK_API_KEY:
         print(f"🔑 点击未拿到 token，启用求解器兜底（PEAK_API_KEY 已配置）...")
         try:
@@ -395,7 +394,6 @@ async def login(page: Page) -> bool:
 
     await asyncio.sleep(1.5)
 
-    # 过盾并拿到 token
     token = ""
     if await _is_turnstile_present(page):
         token = await handle_turnstile(page)
@@ -467,7 +465,7 @@ async def login(page: Page) -> bool:
     return False
 
 
-# ---------- 开机与续期（保持原有逻辑） ----------
+# ---------- 开机与续期 ----------
 async def check_and_power_on(page: Page) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
@@ -669,7 +667,7 @@ async def do_renew(page: Page) -> bool:
 # ---------- 主流程 ----------
 async def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (Patchright + deflare)")
+    print("  Meowlix FreeGP Auto Renew (Patchright + deflare + patchright-turnstile)")
     print("#" * 36)
 
     if not EMAIL or not PASSWORD:
@@ -737,4 +735,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
