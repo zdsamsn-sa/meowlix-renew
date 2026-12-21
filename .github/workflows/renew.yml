@@ -9,6 +9,9 @@ jobs:
   renew:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
 
@@ -18,6 +21,9 @@ jobs:
 
       - name: 安装依赖
         run: |
+          # 关键步骤：清理预装的 Microsoft APT 源，避免 403 错误导致 apt 更新失败
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
+
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
           pip install -U pip
@@ -43,6 +49,7 @@ jobs:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
           if [ -z "$NODE_LINK" ]; then
+            echo "未配置 NODE_LINK，使用直连"
             echo "IS_PROXY=false" >> $GITHUB_ENV
             exit 0
           fi
