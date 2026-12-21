@@ -21,13 +21,13 @@ jobs:
 
       - name: 安装依赖
         run: |
-          # 关键步骤：清理预装的 Microsoft APT 源，避免 403 错误导致 apt 更新失败
+          # 清理预装的微软源，避免 packages.microsoft.com 403 导致 apt 更新失败
           sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | sudo xargs -r rm -f
 
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
+          sudo apt-get install -y xvfb x11-utils fonts-noto-cjk
           pip install -U pip
-          pip install patchright deflare patchright-turnstile requests
+          pip install patchright requests
           patchright install chromium
           patchright install-deps
 
@@ -68,18 +68,42 @@ jobs:
         run: python app.py
         env:
           SERVER_ID: ${{ secrets.SERVER_ID }}
+          COOKIE_NAME: ${{ secrets.COOKIE_NAME }}
+          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           IS_PROXY: ${{ env.IS_PROXY }}
           PROXY_SERVER: ${{ env.PROXY_SERVER }}
-          # 新的 Cookie 配置
-          COOKIE_NAME: ${{ secrets.COOKIE_NAME }}    # 例如 pterodactyl_session
-          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}  # 从浏览器复制的完整值
 
-      - name: 上传截图
+      - name: 自动更新 Cookie Secret
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ ! -f new_cookie.txt ]; then
+            echo "ℹ️ 未生成 new_cookie.txt，跳过更新"
+            exit 0
+          fi
+          NEW_VAL="$(tr -d '\r\n' < new_cookie.txt)"
+          if [ -z "$NEW_VAL" ]; then
+            echo "⚠️ new_cookie.txt 为空，跳过更新"
+            exit 0
+          fi
+          echo "🔑 提取到新 Cookie 长度: ${#NEW_VAL}"
+          if [ -z "$GH_TOKEN" ]; then
+            echo "⚠️ 未配置 GH_PAT Secret，无法自动回写 Secret；请从 state.json artifact 手动获取"
+            exit 0
+          fi
+          gh secret set COOKIE_VALUE --body "$NEW_VAL"
+          echo "✅ 已自动更新 GitHub Secret: COOKIE_VALUE"
+
+      - name: 上传截图与状态
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: screenshots
-          path: '*.png'
+          name: screenshots-and-state
+          path: |
+            *.png
+            state.json
           if-no-files-found: ignore
