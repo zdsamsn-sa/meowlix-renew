@@ -2,20 +2,23 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-过盾: Patchright (隐身内核) + deflare (穿透 Shadow DOM / iframe 坐标点击)
+面板: https://freegp.meowlix.cc
+过盾: Playwright + CDP 鼠标轨迹点击 Turnstile
+续期: overview 页查找 Renew/Extend/Claim → 弹窗确认（含 Add N days）
+说明: 免费档资源也可能依赖 Discord 邀请/Boost 维持；面板无按钮时会明确通知。
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
-import asyncio
+import math
 import socket
 from typing import Optional
 
 import requests
-from patchright.async_api import async_playwright, Page, Browser, BrowserContext
-from deflare import Solver
+from playwright.sync_api import sync_playwright, Page, Browser, BrowserContext
 
 # ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
@@ -32,7 +35,7 @@ IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
 
-# ---------- Telegram 通知 ----------
+# ---------- Telegram ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -73,9 +76,9 @@ def send_tg_photo(path: str, caption: str = "") -> None:
         print(f"⚠️ 截图推送异常: {e}")
 
 
-async def shot(page: Page, name: str, caption: str = "", push: bool = True) -> str:
+def shot(page: Page, name: str, caption: str = "", push: bool = True) -> str:
     try:
-        await page.screenshot(path=name, full_page=False)
+        page.screenshot(path=name, full_page=False)
         print(f"📷 截图: {name}")
         if push:
             send_tg_photo(name, caption or name)
@@ -85,77 +88,213 @@ async def shot(page: Page, name: str, caption: str = "", push: bool = True) -> s
         return ""
 
 
-# ---------- Turnstile 求解（使用 deflare） ----------
-async def handle_turnstile(page: Page, max_attempts: int = 6) -> bool:
-    """通过 deflare 自动穿透 Shadow DOM 并点击 Turnstile 复选框"""
-    print("🔍 处理 Cloudflare Turnstile (deflare + patchright)...")
-    await asyncio.sleep(1.5)
+# ---------- CDP 轨迹点击 ----------
+def cdp_human_click(page: Page, target_x: float, target_y: float, steps: int = 12) -> None:
+    cdp = page.context.new_cdp_session(page)
+    start_x = target_x - 120 - (hash(str(time.time())) % 80)
+    start_y = target_y - 60 - (hash(str(time.time())) % 40)
 
-    # 使用 deflare 的 Solver.expectAndBypass 自动完成检测、坐标计算和点击
-    try:
-        success = await Solver.expectAndBypass(
-            page,
-            backend="patchright",
-            wait_seconds=5,
-            max_attempts=max_attempts,
+    for i in range(steps + 1):
+        t = i / steps
+        cx = start_x + (target_x - start_x) * t
+        cy = start_y + (target_y - start_y) * t + math.sin(t * math.pi) * 20
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseMoved",
+                "x": round(cx, 1),
+                "y": round(cy, 1),
+                "button": "none",
+                "buttons": 0,
+            },
         )
-        if success:
-            print("✅ Turnstile 过盾成功")
+        time.sleep(0.025 + (hash(str(i)) % 15) * 0.002)
+
+    time.sleep(0.12 + (hash(str(time.time())) % 80) * 0.001)
+    cdp.send(
+        "Input.dispatchMouseEvent",
+        {
+            "type": "mousePressed",
+            "x": target_x,
+            "y": target_y,
+            "button": "left",
+            "buttons": 1,
+            "clickCount": 1,
+        },
+    )
+    time.sleep(0.08 + (hash(str(time.time())) % 50) * 0.001)
+    cdp.send(
+        "Input.dispatchMouseEvent",
+        {
+            "type": "mouseReleased",
+            "x": target_x,
+            "y": target_y,
+            "button": "left",
+            "buttons": 0,
+            "clickCount": 1,
+        },
+    )
+
+
+# ---------- Turnstile ----------
+_EXISTS_JS = """
+(() => {
+    if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
+    if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
+    const ifr = document.querySelectorAll('iframe');
+    for (let i = 0; i < ifr.length; i++) {
+        const s = ifr[i].src || '';
+        if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) return true;
+    }
+    const body = (document.body && document.body.innerText) || '';
+    return body.includes('Verify you are human') || body.includes('Success!');
+})()
+"""
+
+_SOLVED_JS = """
+(() => {
+    const i = document.querySelector('input[name="cf-turnstile-response"]');
+    if (i && i.value && String(i.value).length > 20) return true;
+    const body = (document.body && document.body.innerText) || '';
+    if (body.includes('Success!')) return true;
+    const nodes = document.querySelectorAll('div, span, label, p');
+    for (const n of nodes) {
+        const t = (n.innerText || n.textContent || '').trim();
+        if (t === 'Success!' || t === 'Success') return true;
+    }
+    if (document.querySelector('[data-state="success"]')) return true;
+    return false;
+})()
+"""
+
+_SCROLL_TURNSTILE_JS = """
+(() => {
+    const f = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+           || document.querySelector('iframe[src*="turnstile"]')
+           || document.querySelector('.cf-turnstile iframe')
+           || document.querySelector('.cf-turnstile')
+           || document.querySelector('[data-sitekey]');
+    if (f) {
+        try { f.scrollIntoView({block: 'center', inline: 'center'}); } catch(e) {}
+        return true;
+    }
+    return false;
+})()
+"""
+
+_GET_TURNSTILE_RECT_JS = """
+(() => {
+    function rectOf(el) {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
+    const iframes = document.querySelectorAll('iframe');
+    for (const f of iframes) {
+        const s = (f.src || '');
+        if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) {
+            return rectOf(f);
+        }
+    }
+    const widgets = document.querySelectorAll('.cf-turnstile, [data-sitekey]');
+    for (const w of widgets) {
+        const r = rectOf(w);
+        if (r.width > 10) return r;
+    }
+    // 无 src 的小 iframe 也可能是盾
+    for (const f of iframes) {
+        const r = f.getBoundingClientRect();
+        if (r.width > 50 && r.width < 400 && r.height > 40 && r.height < 120) {
+            return { left: r.left, top: r.top, width: r.width, height: r.height };
+        }
+    }
+    return null;
+})()
+"""
+
+
+def is_turnstile_present(page: Page) -> bool:
+    try:
+        return bool(page.evaluate(_EXISTS_JS))
+    except Exception:
+        return False
+
+
+def is_turnstile_solved(page: Page) -> bool:
+    try:
+        return bool(page.evaluate(_SOLVED_JS))
+    except Exception:
+        return False
+
+
+def handle_turnstile(page: Page, max_attempts: int = 8, force: bool = False) -> bool:
+    """CDP 轨迹点击 Turnstile。force=True 时即使 EXISTS 误判也尝试点击。"""
+    print("🔍 处理 Cloudflare Turnstile (CDP)...")
+    time.sleep(1.5)
+
+    if is_turnstile_solved(page):
+        print("✅ 进入时已通过")
+        return True
+
+    present = is_turnstile_present(page)
+    if not present and not force:
+        print("ℹ️ 无 Turnstile 控件")
+        return True
+    if not present and force:
+        print("ℹ️ EXISTS 未命中，仍强制尝试定位/点击（force）")
+
+    try:
+        page.evaluate(_SCROLL_TURNSTILE_JS)
+    except Exception:
+        pass
+    time.sleep(0.6)
+
+    for attempt in range(max_attempts):
+        if is_turnstile_solved(page):
+            print(f"✅ Turnstile 已通过（第 {attempt} 次前）")
             return True
-        print("⚠️ deflare 未能通过 Turnstile，尝试手动兜底...")
-    except Exception as e:
-        print(f"⚠️ deflare 过盾异常: {e}")
 
-    # 兜底：通过 page.frames 找到 challenges.cloudflare.com 并尝试点击
-    for attempt in range(1, 4):
-        print(f"🖱️ 兜底尝试 {attempt}/3: 遍历 frame 点击...")
-        for frame in page.frames:
-            if "challenges.cloudflare.com" not in frame.url:
-                continue
-            try:
-                checkbox = frame.locator('input[type="checkbox"]').first
-                if await checkbox.count() > 0 and await checkbox.is_visible():
-                    await checkbox.click(timeout=3000)
-                    print("  ✅ 通过 frame 直接点击 checkbox")
-                    await asyncio.sleep(2.5)
-                    return True
-            except Exception:
-                continue
-
-        # 尝试通过 iframe 的 bounding_box 进行比例点击
+        print(f"🖱️ 第 {attempt + 1}/{max_attempts} 次 CDP 轨迹点击...")
         try:
-            bbox = await page.evaluate("""() => {
-                const iframes = document.querySelectorAll('iframe');
-                for (const f of iframes) {
-                    const s = f.src || '';
-                    if (s.includes('challenges.cloudflare.com')) {
-                        const r = f.getBoundingClientRect();
-                        if (r.width > 50 && r.height > 30) {
-                            return { left: r.left, top: r.top, width: r.width, height: r.height };
-                        }
-                    }
-                }
-                return null;
-            }""")
-            if bbox:
-                click_x = bbox["left"] + max(24, bbox["width"] / 9)
-                click_y = bbox["top"] + bbox["height"] / 2
-                print(f"  · 兜底 bbox 点击 ({click_x:.0f}, {click_y:.0f})")
-                await page.mouse.move(click_x - 30, click_y - 10)
-                await page.mouse.move(click_x, click_y)
-                await page.mouse.click(click_x, click_y)
-                await asyncio.sleep(2.5)
-                return True
+            page.evaluate(_SCROLL_TURNSTILE_JS)
+            rect = page.evaluate(_GET_TURNSTILE_RECT_JS)
         except Exception:
-            pass
+            rect = None
 
-        await asyncio.sleep(1)
+        if not rect or rect.get("width", 0) < 10:
+            print("  · 未获取到 Turnstile 位置，等待...")
+            time.sleep(1.5)
+            # 相对 Sign in 上方盲点（登录卡居中）
+            try:
+                vp = page.viewport_size or {"width": 1920, "height": 1080}
+                cx = vp["width"] / 2 - 80
+                cy = vp["height"] / 2 + 40
+                print(f"  · 盲点点击 ({cx:.0f},{cy:.0f})")
+                cdp_human_click(page, cx, cy)
+            except Exception as e:
+                print(f"  · 盲点异常: {e}")
+        else:
+            click_x = rect["left"] + 28
+            click_y = rect["top"] + rect["height"] / 2
+            print(f"  · 目标坐标: ({click_x:.0f}, {click_y:.0f})")
+            try:
+                cdp_human_click(page, click_x, click_y)
+            except Exception as e:
+                print(f"  · CDP 点击异常: {e}")
 
-    print("❌ Turnstile 多次尝试仍未通过")
-    return False
+        for _ in range(16):
+            time.sleep(0.5)
+            if is_turnstile_solved(page):
+                print(f"✅ Turnstile 通过（第 {attempt + 1} 次）")
+                return True
+
+        if attempt in (2, 5):
+            shot(page, f"ts_round_{attempt + 1}.png", f"Turnstile 第{attempt + 1}轮", push=False)
+
+    print("❌ Turnstile 多轮未通过")
+    return is_turnstile_solved(page)
 
 
-# ---------- 表单填写与登录 ----------
+# ---------- 登录填表 ----------
 _FILL_JS = """
 ((email, password) => {
     const all = Array.from(document.querySelectorAll('input'));
@@ -170,7 +309,8 @@ _FILL_JS = """
             window.HTMLInputElement.prototype, 'value'
         ).set;
         el.focus();
-        if (setter) setter.call(el, val); else el.value = val;
+        if (setter) setter.call(el, val);
+        else el.value = val;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
@@ -182,8 +322,8 @@ _FILL_JS = """
         const ph = (el.placeholder || '').toLowerCase();
         const n = (el.name || '').toLowerCase();
         if (t === 'password') { pwdEl = el; continue; }
-        if (t === 'email' || ph.includes('email') || ph.includes('user') ||
-            n.includes('email') || n.includes('user')) emailEl = el;
+        if (t === 'email' || n === 'username' || n.includes('email') || n.includes('user') ||
+            ph.includes('email') || ph.includes('user')) emailEl = el;
     }
     if (!emailEl) {
         for (const el of visible) {
@@ -199,122 +339,155 @@ _FILL_JS = """
 """
 
 
-async def fill_login_form(page: Page, email: str, password: str) -> bool:
+def fill_login_form(page: Page, email: str, password: str) -> bool:
+    if not email or not password:
+        print(f"❌ 环境变量为空 EMAIL={bool(email)} PASSWORD={bool(password)}")
+        return False
     try:
-        result = await page.evaluate(_FILL_JS, [email, password])
+        result = page.evaluate(_FILL_JS, [email, password])
         print(f"📝 JS 填写: {result}")
         if result and result.get("ok"):
             return True
     except Exception as e:
         print(f"⚠️ JS 填表异常: {e}")
 
+    for sel in [
+        'input[name="username"]',
+        'input[placeholder*="email" i]',
+        'input[placeholder*="Username" i]',
+        'input[type="email"]',
+        'input[type="text"]',
+        'input[name="email"]',
+    ]:
+        try:
+            el = page.locator(sel).first
+            if el.count() > 0:
+                el.click()
+                el.fill(email)
+                print(f"✅ 填写邮箱: {sel}")
+                break
+        except Exception:
+            continue
+
     try:
-        email_loc = page.locator('input[type="email"], input[type="text"], input[name="username"], input[name="email"]').first
-        if await email_loc.count() > 0:
-            await email_loc.click()
-            await email_loc.fill(email)
-        pwd_loc = page.locator('input[type="password"]').first
-        if await pwd_loc.count() > 0:
-            await pwd_loc.click()
-            await pwd_loc.fill(password)
+        pwd = page.locator('input[type="password"]').first
+        if pwd.count() > 0:
+            pwd.click()
+            pwd.fill(password)
+            print("✅ 填写密码")
             return True
     except Exception as e:
-        print(f"⚠️ 填表回退异常: {e}")
+        print(f"⚠️ 填密码异常: {e}")
     return False
 
 
-async def _click_sign_in(page: Page) -> None:
+def _click_sign_in(page: Page) -> None:
     for text in ["Sign in", "Login", "Log in", "登录"]:
         try:
             btn = page.locator(f'button:has-text("{text}")').first
-            if await btn.count() > 0 and await btn.is_visible():
-                await btn.click()
+            if btn.count() > 0 and btn.is_visible():
+                btn.click()
                 print(f"✅ 点击提交: {text}")
                 return
         except Exception:
             continue
     try:
-        await page.keyboard.press("Enter")
+        page.keyboard.press("Enter")
         print("⌨️ 回车提交")
     except Exception:
         pass
 
 
-async def login(page: Page) -> bool:
+def login(page: Page) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
-    await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
-    await asyncio.sleep(4)
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+    time.sleep(4)
 
     for i in range(30):
-        if await page.locator('input[type="password"]').count() > 0:
+        if page.locator('input[type="password"]').count() > 0:
             print(f"✅ 密码框出现（{i + 1}s）")
             break
-        await asyncio.sleep(1)
+        time.sleep(1)
     else:
-        await shot(page, "login_wait.png", "⚠️ 等待登录表单超时")
+        shot(page, "login_wait.png", "⚠️ 等待登录表单超时")
         return False
 
-    if not await fill_login_form(page, EMAIL, PASSWORD):
-        await shot(page, "login_no_form.png", "❌ 填表失败")
+    if not fill_login_form(page, EMAIL, PASSWORD):
+        shot(page, "login_no_form.png", "❌ 填表失败")
         return False
     print("✅ 已填账号密码")
-    await asyncio.sleep(2)
+    time.sleep(2)
 
-    print("🛡️ 检查并处理 Turnstile...")
-    if await Solver.is_challenge_present(page, backend="patchright"):
-        if not await handle_turnstile(page):
-            await shot(page, "login_turnstile_fail.png", "❌ 登录页 Turnstile 失败")
-            return False
-    else:
-        print("ℹ️ 未检测到 Turnstile 挑战")
+    # 登录页实测始终带 cf-turnstile-response，强制过盾
+    print("🛡️ 强制处理 Turnstile（登录页）...")
+    for wait_i in range(8):
+        if is_turnstile_present(page) or is_turnstile_solved(page):
+            break
+        time.sleep(0.5)
+    ok = handle_turnstile(page, force=True)
+    if not ok and not is_turnstile_solved(page):
+        print("⚠️ 首次过盾未确认，再试一轮...")
+        ok = handle_turnstile(page, force=True)
+    if not ok and "success!" not in (page.evaluate("document.body ? document.body.innerText : ''") or "").lower():
+        shot(page, "login_turnstile_fail.png", "❌ 登录页 Turnstile 失败")
+        print("⚠️ 过盾未确认，仍尝试提交一次")
 
     print("🖱️ 提交登录...")
-    await _click_sign_in(page)
-    await asyncio.sleep(3)
+    _click_sign_in(page)
+    time.sleep(3)
 
-    # 提交后可能再次触发 Turnstile
-    if await Solver.is_challenge_present(page, backend="patchright"):
-        print("🔐 提交后再次出现 Turnstile，处理中...")
-        if not await handle_turnstile(page):
-            await shot(page, "login_turnstile_after_submit.png", "❌ 提交后 Turnstile 失败")
+    if is_turnstile_present(page) and not is_turnstile_solved(page):
+        print("🔐 提交后再次出现 Turnstile...")
+        if handle_turnstile(page, force=True) or is_turnstile_solved(page):
+            _click_sign_in(page)
+            time.sleep(2)
+        else:
+            shot(page, "login_turnstile_after_submit.png", "❌ 提交后 Turnstile 失败")
             return False
-        await _click_sign_in(page)
-        await asyncio.sleep(2)
 
     print("⏳ 等待登录成功...")
-    for _ in range(30):
-        await asyncio.sleep(1)
+    for tick in range(35):
+        time.sleep(1)
         url = page.url.lower()
-        body_text = await page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''")
+        body_text = page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''") or ""
 
-        if any(k in body_text for k in (
-            "invalid credentials", "incorrect password",
-            "invalid email or password", "these credentials do not match",
-        )):
+        if any(
+            k in body_text
+            for k in (
+                "invalid credentials",
+                "incorrect password",
+                "invalid email or password",
+                "these credentials do not match",
+            )
+        ):
             print("❌ 账号或密码错误")
-            await shot(page, "login_bad.png", "❌ Invalid credentials")
+            shot(page, "login_bad.png", "❌ Invalid credentials")
             return False
 
         if "/auth/login" in url:
-            if "success!" in body_text:
-                print("⏳ 盾已 Success，再次提交...")
-                await _click_sign_in(page)
-                await asyncio.sleep(2)
+            if "success!" in body_text or is_turnstile_solved(page):
+                if tick % 4 == 0:
+                    print("⏳ 盾已 Success，再次提交...")
+                    _click_sign_in(page)
             continue
 
-        if any(k in url for k in ("/server", "/account", "/dashboard")):
+        if any(k in url for k in ("/server", "/account", "/dashboard", "/servers")):
             print(f"✅ 登录成功: {page.url}")
             return True
-        if any(k in body_text for k in ("sign out", "logout", "dashboard", "your servers")):
+        if any(k in body_text for k in ("sign out", "logout", "dashboard", "your servers", "overview")):
             print(f"✅ 登录成功: {page.url}")
+            return True
+        # 根路径且已离开 login
+        if url.rstrip("/").endswith("freegp.meowlix.cc") and "/auth/" not in url:
+            print(f"✅ 登录成功(根路径): {page.url}")
             return True
 
     print(f"❌ 登录超时: {page.url}")
-    await shot(page, "login_failed.png", "❌ 登录超时")
+    shot(page, "login_failed.png", "❌ 登录超时")
     return False
 
 
-# ---------- 开机与续期 ----------
+# ---------- 开机 ----------
 _CLICK_START_JS = """
 (() => {
     const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
@@ -336,15 +509,15 @@ _CLICK_START_JS = """
 """
 
 
-async def check_and_power_on(page: Page) -> None:
+def check_and_power_on(page: Page) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
-    await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
-    await asyncio.sleep(5)
-    await shot(page, "server_page.png", "🖥️ 服务器 Overview", push=False)
+    page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
+    time.sleep(5)
+    shot(page, "server_page.png", "🖥️ 服务器 Overview", push=False)
 
-    body = await page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''")
+    body = page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''") or ""
     offline = any(k in body for k in ("offline", "stopped", "installing", "离线"))
-    online = any(k in body for k in ("online", "running", "starting", "在线"))
+    online = any(k in body for k in ("online", "running", "starting", "在线", "uptime"))
     print(f"状态启发式 online={online} offline={offline}")
 
     if online and not offline:
@@ -352,11 +525,11 @@ async def check_and_power_on(page: Page) -> None:
         return
 
     try:
-        name = await page.evaluate(_CLICK_START_JS)
+        name = page.evaluate(_CLICK_START_JS)
         if name:
             print(f"✅ 开机: {name}")
-            await asyncio.sleep(6)
-            await shot(page, "after_start.png", f"⚡ 已点开机 {name}", push=False)
+            time.sleep(6)
+            shot(page, "after_start.png", f"⚡ 已点开机 {name}", push=False)
             send_tg("⚡", "已尝试开机", str(name))
             return
     except Exception as e:
@@ -365,86 +538,136 @@ async def check_and_power_on(page: Page) -> None:
     for name in ["Start", "Power On", "开机", "Start Server"]:
         try:
             btn = page.locator(f'button:has-text("{name}")').first
-            if await btn.count() > 0 and await btn.is_visible():
-                await btn.click()
+            if btn.count() > 0 and btn.is_visible():
+                btn.click()
                 print(f"✅ 开机: {name}")
-                await asyncio.sleep(6)
-                await shot(page, "after_start.png", f"⚡ 已点开机 {name}", push=False)
+                time.sleep(6)
+                shot(page, "after_start.png", f"⚡ 已点开机 {name}", push=False)
                 send_tg("⚡", "已尝试开机", name)
                 return
         except Exception:
             continue
 
-    print("⚠️ 未找到 Start 按钮")
-    await shot(page, "no_start.png", "⚠️ 未找到开机按钮", push=True)
+    print("⚠️ 未找到 Start 按钮（可能已在运行）")
+    shot(page, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
-_FIND_RENEW_JS = """
+# ---------- 续期 ----------
+_LIST_BUTTONS_JS = """
+(() => {
+    return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+        .filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        })
+        .map(el => {
+            const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+            const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
+            return { text: t, disabled, tag: el.tagName.toLowerCase() };
+        })
+        .filter(x => x.text)
+        .slice(0, 60);
+})()
+"""
+
+_FIND_ACTION_JS = """
 (() => {
     function visible(el) {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
     }
+    // 精确匹配优先，再模糊
+    const exact = ['renew', 'extend', 'claim', 'keep alive', '续期', '延长', '领取'];
+    const soft = ['renew', 'extend', 'claim', '续期'];
     const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     const found = [];
     for (const el of els) {
         if (!visible(el)) continue;
         const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
         const low = txt.toLowerCase();
-        if (low === 'renew' || (low.includes('renew') && !low.includes(' in ') && !low.includes('renew in'))) {
-            const disabled = !!(
-                el.disabled ||
-                el.getAttribute('disabled') !== null ||
-                el.getAttribute('aria-disabled') === 'true' ||
-                el.classList.contains('disabled')
-            );
-            found.push({ text: txt, disabled, tag: el.tagName.toLowerCase() });
+        // 排除 "renew in" / "expires in" 等状态文案
+        if (low.includes('renew in') || low.includes('expires') || low.includes('expire')) continue;
+        let hit = exact.includes(low);
+        if (!hit) {
+            for (const k of soft) {
+                if (low === k || (low.startsWith(k + ' ') && low.length < 24)) { hit = true; break; }
+            }
         }
+        if (!hit) continue;
+        const disabled = !!(
+            el.disabled ||
+            el.getAttribute('disabled') !== null ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            el.classList.contains('disabled') ||
+            el.classList.contains('opacity-50')
+        );
+        found.push({ text: txt, disabled, tag: el.tagName.toLowerCase() });
     }
     return { count: found.length, enabled: found.some(x => !x.disabled), items: found };
 })()
 """
 
-_CLICK_RENEW_JS = """
+_CLICK_ACTION_JS = """
 (() => {
     function visible(el) {
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
     }
+    const exact = ['renew', 'extend', 'claim', 'keep alive', '续期', '延长', '领取'];
+    const soft = ['renew', 'extend', 'claim', '续期'];
     const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     for (const el of els) {
         if (!visible(el)) continue;
         const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
         const low = txt.toLowerCase();
-        if (low === 'renew' || (low.includes('renew') && !low.includes(' in ') && !low.includes('renew in'))) {
-            const disabled = !!(
-                el.disabled ||
-                el.getAttribute('disabled') !== null ||
-                el.getAttribute('aria-disabled') === 'true' ||
-                el.classList.contains('disabled')
-            );
-            if (disabled) continue;
-            try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch(e) {}
-            el.click();
-            return { clicked: true, text: txt };
+        if (low.includes('renew in') || low.includes('expires') || low.includes('expire')) continue;
+        let hit = exact.includes(low);
+        if (!hit) {
+            for (const k of soft) {
+                if (low === k || (low.startsWith(k + ' ') && low.length < 24)) { hit = true; break; }
+            }
         }
+        if (!hit) continue;
+        const disabled = !!(
+            el.disabled ||
+            el.getAttribute('disabled') !== null ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            el.classList.contains('disabled')
+        );
+        if (disabled) continue;
+        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch(e) {}
+        el.click();
+        return { clicked: true, text: txt };
     }
     return { clicked: false };
 })()
 """
 
+# 弹窗确认：Confirm / Add N days / Yes / OK
 _CLICK_CONFIRM_JS = """
 (() => {
-    const words = ['confirm', 'yes', 'renew', 'ok', 'continue', '确认', '确定', '继续'];
     const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     for (const el of els) {
         const r = el.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) continue;
         if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        if (words.includes(t)) {
-            el.click();
-            return { clicked: true, text: t };
+        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        const low = t.toLowerCase();
+        if (/^add\\s+\\d+\\s+days?$/i.test(t)) {
+            el.click(); return { clicked: true, text: t };
+        }
+        if (['confirm', 'yes', 'ok', 'continue', 'renew', '确认', '确定', '继续'].includes(low)) {
+            el.click(); return { clicked: true, text: t };
+        }
+    }
+    // 次选：含 add+day，排除 cancel/upgrade
+    for (const el of els) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        const low = t.toLowerCase();
+        if (/add/.test(low) && /day/.test(low) && !/cancel/.test(low) && !/upgrade/.test(low)) {
+            el.click(); return { clicked: true, text: t };
         }
     }
     return { clicked: false };
@@ -452,92 +675,147 @@ _CLICK_CONFIRM_JS = """
 """
 
 
-async def do_renew(page: Page) -> bool:
-    print(f"\n🔄 前往服务器概览页执行续期: {SERVER_URL}")
-    await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
-    await asyncio.sleep(4)
+def do_renew(page: Page) -> bool:
+    print(f"\n🔄 续期 overview: {SERVER_URL}")
+    page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
+    time.sleep(4)
 
     if "/auth/login" in page.url.lower():
-        print("❌ 会话已过期，请重新登录")
-        await shot(page, "renew_session_expired.png", "❌ 续期时会话过期", push=True)
+        print("❌ 会话已过期")
+        shot(page, "renew_session_expired.png", "❌ 续期时会话过期", push=True)
         return False
 
-    await shot(page, "renew_overview_before.png", "📄 续期前概览页", push=False)
+    shot(page, "renew_overview_before.png", "📄 续期前概览页", push=False)
+
+    # 打印可见按钮，便于对照面板真实文案
+    try:
+        buttons = page.evaluate(_LIST_BUTTONS_JS)
+        print(f"🧭 overview 可见按钮: {buttons}")
+    except Exception as e:
+        print(f"  列表按钮: {e}")
+        buttons = []
 
     try:
-        info = await page.evaluate(_FIND_RENEW_JS)
-        print(f"🔍 Renew 按钮检测: {info}")
+        info = page.evaluate(_FIND_ACTION_JS)
+        print(f"🔍 续期动作检测: {info}")
     except Exception as e:
-        print(f"⚠️ 检测 Renew 按钮失败: {e}")
+        print(f"⚠️ 检测失败: {e}")
         info = None
 
     if not info or not info.get("count"):
-        print("ℹ️ 未找到 Renew 按钮。可能未进入续期窗口（到期前3天），或需 Discord Boost。")
-        send_tg("ℹ️", "未找到续期按钮", f"服务器 {SERVER_ID} 可能未进入续期窗口。")
-        await shot(page, "renew_no_button.png", "ℹ️ 未找到 Renew 按钮")
+        print(
+            "ℹ️ 未找到 Renew/Extend/Claim。\n"
+            "  Meowlix FreeGP 可能：① 未进入可续期窗口；"
+            "② 免费档靠 Discord 邀请/Boost 维持（/reward claim），面板本身无每日续期按钮。"
+        )
+        send_tg(
+            "ℹ️",
+            "未找到续期按钮",
+            f"服务器 {SERVER_ID}\n请检查 overview 是否有 Renew，或 Discord 奖励是否仍有效。",
+        )
+        shot(page, "renew_no_button.png", "ℹ️ 未找到 Renew/Extend/Claim")
         return False
 
     if not info.get("enabled"):
-        print("⏳ Renew 按钮存在但被禁用（尚未进入续期窗口）。")
-        send_tg("⏳", "续期按钮不可用", "尚未进入续期窗口，请在到期前3天内重试。")
+        print("⏳ 找到续期相关按钮但均被禁用。")
+        send_tg("⏳", "续期按钮不可用", "按钮存在但禁用，可能未到续期窗口。")
+        shot(page, "renew_disabled.png", "⏳ 续期按钮禁用")
         return False
 
-    print("🖱️ 点击 Renew 按钮...")
-    clicked = await page.evaluate(_CLICK_RENEW_JS)
+    print("🖱️ 点击续期动作按钮...")
+    clicked = page.evaluate(_CLICK_ACTION_JS)
     print(f"  · JS 点击结果: {clicked}")
 
     if not clicked or not clicked.get("clicked"):
-        print("❌ 未能点击 Renew 按钮")
-        await shot(page, "renew_click_fail.png", "❌ 点击 Renew 失败")
+        # Playwright 兜底
+        for text in ["Renew", "Extend", "Claim", "续期"]:
+            try:
+                btn = page.locator(f'button:has-text("{text}")').first
+                if btn.count() > 0 and btn.is_visible() and btn.is_enabled():
+                    btn.click()
+                    print(f"✅ Playwright 点击: {text}")
+                    clicked = {"clicked": True, "text": text}
+                    break
+            except Exception:
+                continue
+
+    if not clicked or not clicked.get("clicked"):
+        print("❌ 未能点击续期按钮")
+        shot(page, "renew_click_fail.png", "❌ 点击续期失败")
         return False
 
-    await asyncio.sleep(2.5)
+    time.sleep(2.5)
 
-    if await Solver.is_challenge_present(page, backend="patchright"):
-        print("🔐 续期点击后触发 Turnstile，处理中...")
-        if not await handle_turnstile(page):
-            print("⚠️ 续期 Turnstile 未通过，但继续检查确认弹窗/结果")
+    if is_turnstile_present(page) and not is_turnstile_solved(page):
+        print("🔐 续期后触发 Turnstile...")
+        handle_turnstile(page, force=True)
 
-    for _ in range(2):
-        res = await page.evaluate(_CLICK_CONFIRM_JS)
+    # 弹窗确认（Add N days / Confirm / Yes）
+    confirmed = False
+    for i in range(3):
+        res = page.evaluate(_CLICK_CONFIRM_JS)
         print(f"  · 确认弹窗点击: {res}")
         if res and res.get("clicked"):
-            await asyncio.sleep(3)
+            confirmed = True
+            time.sleep(3)
             break
-        await asyncio.sleep(0.5)
+        time.sleep(0.8)
 
-    await asyncio.sleep(5)
-    await shot(page, "renew_overview_after.png", "📄 续期后概览页")
+    if not confirmed:
+        # 文案里若已有 Add N days
+        src = page.content() or ""
+        m = re.search(r"Add\s+(\d+)\s+days?", src, re.I)
+        if m:
+            print(f"ℹ️ 页面出现 Add {m.group(1)} days，尝试选择器点击")
+            try:
+                page.locator(f'button:has-text("Add {m.group(1)} days")').first.click()
+                confirmed = True
+                time.sleep(3)
+            except Exception as e:
+                print(f"  · 选择器: {e}")
 
-    page_text = (await page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''") or "").lower()
+    time.sleep(4)
+    shot(page, "renew_overview_after.png", "📄 续期后概览页")
+
+    page_text = (page.evaluate("document.body ? document.body.innerText.toLowerCase() : ''") or "").lower()
     success_keywords = [
-        "renewed", "extended", "续期成功", "已续期",
-        "renewal successful", "successfully renewed",
+        "renewed",
+        "extended",
+        "续期成功",
+        "已续期",
+        "renewal successful",
+        "successfully renewed",
+        "claim successful",
     ]
     if any(kw in page_text for kw in success_keywords):
-        print("✅ 检测到续期成功提示。")
+        print("✅ 检测到续期成功提示")
         send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期。")
         return True
 
     try:
-        after_info = await page.evaluate(_FIND_RENEW_JS)
+        after_info = page.evaluate(_FIND_ACTION_JS)
         print(f"🔍 续期后按钮状态: {after_info}")
         if after_info and after_info.get("count") and not after_info.get("enabled"):
-            print("✅ Renew 按钮已重新禁用（通常表示续期已完成）。")
-            send_tg("✅", "续期成功", f"服务器 {SERVER_ID} Renew 按钮已重新禁用。")
+            print("✅ 续期按钮已重新禁用（通常表示已完成）")
+            send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 按钮已重新禁用。")
             return True
     except Exception:
         pass
 
-    print("⚠️ 未检测到明确成功提示，续期结果待确认。")
-    send_tg("⚠️", "续期结果待确认", f"服务器 {SERVER_ID} 续期操作已执行，请手动检查。")
+    if confirmed:
+        print("⚠️ 已点确认，结果待人工核对")
+        send_tg("⚠️", "续期已操作，结果待确认", f"服务器 {SERVER_ID}")
+        return True
+
+    print("⚠️ 未检测到明确成功提示")
+    send_tg("⚠️", "续期结果待确认", f"服务器 {SERVER_ID}")
     return False
 
 
-# ---------- 主流程 ----------
-async def main() -> None:
+def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (Patchright + deflare)")
+    print("  Meowlix FreeGP Auto Renew")
+    print("  Playwright + CDP Turnstile")
     print("#" * 36)
 
     if not EMAIL or not PASSWORD:
@@ -562,8 +840,8 @@ async def main() -> None:
     else:
         print("🌐 直连")
 
-    async with async_playwright() as p:
-        browser: Browser = await p.chromium.launch(
+    with sync_playwright() as p:
+        browser: Browser = p.chromium.launch(
             headless=False,
             args=[
                 "--disable-blink-features=AutomationControlled",
@@ -573,7 +851,7 @@ async def main() -> None:
             ],
             proxy=proxy,
         )
-        context: BrowserContext = await browser.new_context(
+        context: BrowserContext = browser.new_context(
             viewport={"width": 1920, "height": 1080},
             locale="en-US",
             user_agent=(
@@ -582,46 +860,43 @@ async def main() -> None:
                 "Chrome/120.0.0.0 Safari/537.36"
             ),
         )
-        page: Page = await context.new_page()
-
-        # 注入补丁脚本隐藏自动化特征
-        await page.add_init_script("""
+        page: Page = context.new_page()
+        page.add_init_script(
+            """
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             window.chrome = { runtime: {} };
             Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
             Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-        """)
+            """
+        )
 
         try:
-            if not await login(page):
+            if not login(page):
                 print("\n❌ 登录失败")
                 send_tg("❌", "登录失败", "")
                 raise SystemExit(1)
 
             send_tg("✅", "登录成功", "")
-            await check_and_power_on(page)
-            await do_renew(page)
+            check_and_power_on(page)
+            do_renew(page)
             print("\n✅ 流程结束")
         except SystemExit:
             raise
         except Exception as e:
-            print(f"\n❌ 异常: {e}")
+            print(f"❌ {e}")
             try:
-                await shot(page, "error.png", f"❌ {str(e)[:200]}")
+                shot(page, "error.png", f"❌ {e}")
             except Exception:
                 pass
             send_tg("❌", "脚本异常", str(e)[:200])
             raise SystemExit(1)
         finally:
             try:
-                await context.close()
-            except Exception:
-                pass
-            try:
-                await browser.close()
+                context.close()
+                browser.close()
             except Exception:
                 pass
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
