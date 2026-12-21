@@ -2,21 +2,23 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-修复: 填表串值、Patchright 隔离上下文、Turnstile token 携带、提交按钮真实点击
+过盾: Patchright + deflare + 主世界 token 轮询/回调激活 + 鼠标轨迹兜底
 """
 
 from __future__ import annotations
 
 import os
 import time
+import math
 import asyncio
 import socket
-import requests
-from typing import Optional
+from typing import Optional, Any
 
+import requests
 from patchright.async_api import async_playwright, Page, Browser, BrowserContext
 from deflare import Solver
 
+# ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
 PASSWORD = os.environ.get("PASSWORD", "").strip()
 SERVER_ID = os.environ.get("SERVER_ID", "1161ba23").strip()
@@ -31,6 +33,7 @@ IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
 
+# ---------- 通知与截图 ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -83,143 +86,436 @@ async def shot(page: Page, name: str, caption: str = "", push: bool = True) -> s
         return ""
 
 
-# ---------- 填表（严格分离） ----------
-_FILL_JS = """
-((email, password) => {
-    const all = Array.from(document.querySelectorAll('input'));
-    const visible = all.filter(el => {
-        const t = (el.type || 'text').toLowerCase();
-        if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-    });
+# ---------- 主世界 JS 求值辅助 ----------
+async def eval_page(page: Page, script: str, arg: Any = None) -> Any:
+    """优先在主世界执行，兼容 patchright 的 isolated_context 参数。"""
+    try:
+        if arg is not None:
+            return await page.evaluate(script, arg, isolated_context=False)
+        return await page.evaluate(script, isolated_context=False)
+    except TypeError:
+        if arg is not None:
+            return await page.evaluate(script, arg)
+        return await page.evaluate(script)
 
-    function setVal(el, val) {
-        const setter = Object.getOwnPropertyDescriptor(
-            window.HTMLInputElement.prototype, 'value'
-        ).set;
-        el.focus();
-        if (setter) setter.call(el, val); else el.value = val;
+
+# ---------- Turnstile 相关 JS ----------
+_EXPAND_JS = """
+(() => {
+    const iframes = document.querySelectorAll('iframe');
+    iframes.forEach(f => {
+        const s = f.src || '';
+        if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) {
+            f.style.width = '300px';
+            f.style.height = '70px';
+            f.style.minWidth = '300px';
+            f.style.minHeight = '65px';
+            f.style.visibility = 'visible';
+            f.style.opacity = '1';
+            f.style.pointerEvents = 'auto';
+            let p = f.parentElement;
+            for (let i = 0; i < 12 && p; i++) {
+                try { p.style.overflow = 'visible'; p.style.zIndex = '2147483646'; } catch(e) {}
+                p = p.parentElement;
+            }
+        }
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(el => {
+        el.style.visibility = 'visible';
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
+    });
+    const el = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
+            || document.querySelector('.cf-turnstile')
+            || document.querySelector('[data-sitekey]');
+    if (el) {
+        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch(e) {}
+    }
+    return true;
+})()
+"""
+
+_GET_TOKEN_JS = """
+(() => {
+    let val = '';
+    const inputs = document.querySelectorAll(
+        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+    );
+    for (const i of inputs) {
+        if (i && i.value && String(i.value).length > val.length) {
+            val = String(i.value);
+        }
+    }
+    if (!val && window.turnstile && typeof window.turnstile.getResponse === 'function') {
+        try {
+            const r = window.turnstile.getResponse();
+            if (r) val = String(r);
+        } catch(e) {}
+    }
+    return val;
+})()
+"""
+
+_INJECT_TOKEN_JS = """
+((tk) => {
+    let filled = false;
+    const inputs = document.querySelectorAll(
+        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+    );
+    for (const el of inputs) {
+        if (tk) el.value = tk;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        filled = true;
     }
-
-    // 1. 先找密码框
-    let pwdEl = visible.find(el => (el.type || '').toLowerCase() === 'password');
-    // 2. 再找邮箱框：优先 type=email，其次 placeholder/name 包含 email/user，最后首个文本输入
-    let emailEl = visible.find(el => (el.type || '').toLowerCase() === 'email');
-    if (!emailEl) {
-        emailEl = visible.find(el => {
-            const ph = (el.placeholder || '').toLowerCase();
-            const n = (el.name || '').toLowerCase();
-            return ph.includes('email') || ph.includes('user') || n.includes('email') || n.includes('user');
-        });
+    // 尝试触发常见回调
+    const fns = [
+        'turnstileCallback', 'onTurnstileSuccess', 'onTurnstileVerify',
+        'turnstileSuccess', 'cfTurnstileCallback', 'onSuccess'
+    ];
+    for (const name of fns) {
+        if (typeof window[name] === 'function') {
+            try { window[name](tk); } catch(e) {}
+        }
     }
-    if (!emailEl) {
-        emailEl = visible.find(el => (el.type || 'text').toLowerCase() === 'text');
-    }
-
-    if (!emailEl || !pwdEl) {
-        return { ok: false, hasEmail: !!emailEl, hasPwd: !!pwdEl, visibleCount: visible.length };
-    }
-
-    // 清空后重新填
-    setVal(emailEl, '');
-    setVal(pwdEl, '');
-    setVal(emailEl, email);
-    setVal(pwdEl, password);
-
-    return {
-        ok: true,
-        emailTag: emailEl.tagName,
-        emailType: emailEl.type,
-        emailVal: String(emailEl.value || ''),
-        pwdLen: String(pwdEl.value || '').length
-    };
+    return { filled, tokenLen: tk ? tk.length : 0 };
 })
 """
 
 
-async def fill_login_form(page: Page, email: str, password: str) -> bool:
-    # 优先使用 JS 一次性填好
+async def wait_for_turnstile_token(page: Page, timeout: int = 25) -> str:
+    print(f"⏳ 等待 Turnstile token（最多 {timeout}s）...")
+    loops = timeout * 2
+    for i in range(loops):
+        try:
+            token = await eval_page(page, _GET_TOKEN_JS)
+        except Exception:
+            token = ""
+        if token and len(token) > 20:
+            print(f"✅ 已获取 Turnstile token，长度: {len(token)}（{i * 0.5:.1f}s）")
+            return token
+        await asyncio.sleep(0.5)
+    print("❌ 等待 Turnstile token 超时，当前为空")
+    return ""
+
+
+async def inject_turnstile_token(page: Page, token: str) -> bool:
     try:
-        result = await page.evaluate(_FILL_JS, [email, password])
-        print(f"📝 JS 填写: {result}")
-        if result and result.get("ok"):
-            # 二次校验：确认没有串值
-            email_val = result.get("emailVal", "")
-            if email_val == email:
-                print("✅ 填表校验通过：邮箱独立、密码长度正常")
-                return True
-            else:
-                print(f"⚠️ 填表后邮箱值异常: {email_val!r}，尝试 Playwright 回退")
+        res = await eval_page(page, _INJECT_TOKEN_JS, token)
+        print(f"🧩 注入 token 结果: {res}")
+        return bool(res and res.get("filled"))
     except Exception as e:
-        print(f"⚠️ JS 填表异常: {e}")
+        print(f"⚠️ 注入 token 异常: {e}")
+        return False
 
-    # Playwright 回退：先密码，再邮箱，避免误填
+
+async def _is_turnstile_present(page: Page) -> bool:
+    js = """
+    (() => {
+        if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
+        if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
+        for (const f of document.querySelectorAll('iframe')) {
+            const s = f.src || '';
+            if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) return true;
+        }
+        const body = (document.body && document.body.innerText) || '';
+        return body.includes('Verify you are human') || body.includes('Success!');
+    })()
+    """
     try:
-        pwd = page.locator('input[type="password"]').first
-        if await pwd.count() > 0:
-            await pwd.click()
-            await pwd.fill("")
-            await pwd.fill(password)
-
-        email_input = page.locator('input[type="email"]').first
-        if await email_input.count() == 0:
-            email_input = page.locator('input[type="text"], input[name="username"], input[name="email"]').first
-        if await email_input.count() > 0:
-            await email_input.click()
-            await email_input.fill("")
-            await email_input.fill(email)
-            print("✅ Playwright 回退填表完成")
+        if await eval_page(page, js):
             return True
-    except Exception as e:
-        print(f"⚠️ Playwright 回退填表异常: {e}")
+    except Exception:
+        pass
+    for frame in page.frames:
+        if "challenges.cloudflare.com" in frame.url:
+            return True
     return False
 
 
-# ---------- Turnstile 处理 ----------
-async def handle_turnstile(page: Page, max_attempts: int = 6) -> bool:
-    print("🔍 处理 Cloudflare Turnstile (deflare + patchright)...")
-    await asyncio.sleep(1.5)
+# ---------- 鼠标轨迹点击兜底 ----------
+async def human_click(page: Page, x: float, y: float, steps: int = 10) -> None:
+    sx = max(1.0, x - 90 - (int(time.time() * 1000) % 50))
+    sy = max(1.0, y - 45 - (int(time.time() * 1000) % 30))
+    for i in range(steps + 1):
+        t = i / steps
+        cx = sx + (x - sx) * t
+        cy = sy + (y - sy) * t + math.sin(t * math.pi) * 10
+        await page.mouse.move(cx, cy)
+        await asyncio.sleep(0.025)
+    await asyncio.sleep(0.12)
+    await page.mouse.click(x, y, delay=80)
 
-    # 使用 deflare 原生方法
+
+async def fallback_click_turnstile(page: Page) -> bool:
+    """通过 iframe bounding_box / frame_locator 兜底点击复选框。"""
     try:
-        success = await Solver.expectAndBypass(
-            page,
-            backend="patchright",
-            wait_seconds=5,
-            max_attempts=max_attempts,
-        )
-        if success:
-            print("✅ deflare 过盾成功")
-            # 过盾后稍等 token 落盘
-            await asyncio.sleep(2)
-            return True
-    except Exception as e:
-        print(f"⚠️ deflare 过盾异常: {e}")
+        await eval_page(page, _EXPAND_JS)
+    except Exception:
+        pass
+    await asyncio.sleep(0.5)
 
-    # 兜底：直接点击 challenge frame 内的 checkbox
-    for attempt in range(1, 4):
-        print(f"🖱️ 兜底尝试 {attempt}/3: 遍历 frame 点击...")
-        for frame in page.frames:
-            if "challenges.cloudflare.com" not in frame.url:
-                continue
+    # 1. 遍历 Cloudflare frame 直接点 checkbox / label
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in frame.url:
+            continue
+        for sel in ['input[type="checkbox"]', 'label', 'div[role="checkbox"]']:
             try:
-                checkbox = frame.locator('input[type="checkbox"]').first
-                if await checkbox.count() > 0 and await checkbox.is_visible():
-                    await checkbox.click(timeout=3000)
-                    print("  ✅ 通过 frame 直接点击 checkbox")
-                    await asyncio.sleep(2.5)
+                loc = frame.locator(sel).first
+                if await loc.count() > 0 and await loc.is_visible():
+                    await loc.click(timeout=3000)
+                    print(f"  · frame 直接点击 {sel}")
+                    await asyncio.sleep(2.0)
                     return True
             except Exception:
                 continue
-        await asyncio.sleep(1)
 
-    print("❌ Turnstile 多次尝试仍未通过")
+    # 2. 通过 iframe 外层 bounding_box 比例点击
+    try:
+        bbox = await eval_page(page, """
+        (() => {
+            const fs = document.querySelectorAll('iframe');
+            for (const f of fs) {
+                const s = f.src || '';
+                if (s.includes('challenges.cloudflare.com') || s.includes('turnstile')) {
+                    const r = f.getBoundingClientRect();
+                    if (r.width > 50 && r.height > 30) {
+                        return { left: r.left, top: r.top, width: r.width, height: r.height };
+                    }
+                }
+            }
+            const c = document.querySelector('.cf-turnstile, [data-sitekey]');
+            if (c) {
+                const r = c.getBoundingClientRect();
+                if (r.width > 50 && r.height > 30) {
+                    return { left: r.left, top: r.top, width: r.width, height: r.height };
+                }
+            }
+            return null;
+        })()
+        """)
+        if bbox:
+            cx = bbox["left"] + max(24, bbox["width"] / 9)
+            cy = bbox["top"] + bbox["height"] / 2
+            print(f"  · bbox 鼠标轨迹点击 ({cx:.0f}, {cy:.0f})")
+            await human_click(page, cx, cy)
+            await asyncio.sleep(2.0)
+            return True
+    except Exception as e:
+        print(f"  · bbox 兜底异常: {e}")
+
     return False
+
+
+# ---------- Turnstile 总处理 ----------
+async def handle_turnstile(page: Page, max_attempts: int = 4) -> str:
+    """
+    返回有效 token 字符串；失败返回空字符串。
+    """
+    print("🔍 处理 Cloudflare Turnstile (deflare + patchright)...")
+    await asyncio.sleep(1.5)
+
+    if not await _is_turnstile_present(page):
+        print("ℹ️ 页面未检测到 Turnstile")
+        # 再查一下是否存在已生成的 token
+        return await wait_for_turnstile_token(page, timeout=2)
+
+    # 先看是否已经有 token
+    try:
+        existing = await eval_page(page, _GET_TOKEN_JS)
+        if existing and len(existing) > 20:
+            print(f"✅ 进入时已有 token，长度: {len(existing)}")
+            return existing
+    except Exception:
+        pass
+
+    try:
+        await eval_page(page, _EXPAND_JS)
+    except Exception:
+        pass
+    await asyncio.sleep(0.6)
+
+    for attempt in range(1, max_attempts + 1):
+        print(f"🛡️ Turnstile 第 {attempt}/{max_attempts} 轮...")
+
+        # 1. deflare 自动求解
+        try:
+            ok = await Solver.expectAndBypass(
+                page,
+                backend="patchright",
+                wait_seconds=5,
+                max_attempts=3,
+            )
+            print(f"  · deflare 返回: {ok}")
+        except Exception as e:
+            print(f"  · deflare 异常: {e}")
+
+        # 2. 轮询等待真实 token
+        token = await wait_for_turnstile_token(page, timeout=12)
+        if token:
+            await inject_turnstile_token(page, token)
+            return token
+
+        # 3. 如果无 token，尝试主世界触发回调 / 重新读取
+        await inject_turnstile_token(page, "")
+        await asyncio.sleep(1.5)
+        token = await wait_for_turnstile_token(page, timeout=6)
+        if token:
+            await inject_turnstile_token(page, token)
+            return token
+
+        # 4. 鼠标轨迹兜底点击
+        print("  · deflare 后仍无 token，尝试坐标/Frame 兜底点击...")
+        if await fallback_click_turnstile(page):
+            token = await wait_for_turnstile_token(page, timeout=12)
+            if token:
+                await inject_turnstile_token(page, token)
+                return token
+
+        if attempt in (2, 3):
+            await shot(page, f"ts_round_{attempt}.png", f"Turnstile 第{attempt}轮", push=False)
+        await asyncio.sleep(1.5)
+
+    print("❌ Turnstile 多轮处理后仍无有效 token")
+    return ""
+
+
+# ---------- 登录表单填写 ----------
+async def fill_login_form(page: Page, email: str, password: str) -> bool:
+    print("📝 开始填写登录表单...")
+
+    # 定位密码框
+    pwd_loc = page.locator('input[type="password"]').first
+    if await pwd_loc.count() == 0:
+        print("❌ 未找到密码框")
+        return False
+
+    # 定位邮箱/用户名框：排除 password / hidden / checkbox
+    email_loc = page.locator(
+        'input[type="email"], '
+        'input[name="email"], '
+        'input[name="username"], '
+        'input[placeholder*="email" i], '
+        'input[placeholder*="user" i], '
+        'input[type="text"]'
+    ).first
+    if await email_loc.count() == 0:
+        print("❌ 未找到邮箱/用户名框")
+        return False
+
+    try:
+        # 先填邮箱
+        await email_loc.scroll_into_view_if_needed()
+        await email_loc.click(timeout=5000)
+        await email_loc.fill("")
+        await asyncio.sleep(0.15)
+        await email_loc.fill(email)
+        await asyncio.sleep(0.15)
+
+        # 再填密码
+        await pwd_loc.click(timeout=5000)
+        await pwd_loc.fill("")
+        await asyncio.sleep(0.15)
+        await pwd_loc.fill(password)
+        await asyncio.sleep(0.2)
+
+        # 校验
+        ev = await email_loc.input_value()
+        pv = await pwd_loc.input_value()
+        print(f"🔎 校验: email={ev!r}, pwd_len={len(pv)}")
+
+        if ev != email or password in ev:
+            print("⚠️ 邮箱值异常，JS 强制重填...")
+            js = """
+            ((email, password) => {
+                const inputs = Array.from(document.querySelectorAll('input'));
+                const visible = inputs.filter(el => {
+                    const t = (el.type || 'text').toLowerCase();
+                    if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                });
+                const pwd = visible.find(el => (el.type || '').toLowerCase() === 'password');
+                let mail = visible.find(el => (el.type || '').toLowerCase() === 'email');
+                if (!mail) {
+                    mail = visible.find(el => {
+                        const ph = (el.placeholder || '').toLowerCase();
+                        const n = (el.name || '').toLowerCase();
+                        return ph.includes('email') || ph.includes('user') || n.includes('email') || n.includes('user');
+                    });
+                }
+                if (!mail) {
+                    mail = visible.find(el => (el.type || '').toLowerCase() === 'text');
+                }
+                function setVal(el, val) {
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                    el.focus();
+                    if (setter) setter.call(el, val); else el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new Event('keyup', { bubbles: true }));
+                }
+                if (mail) setVal(mail, email);
+                if (pwd) setVal(pwd, password);
+                return {
+                    ok: !!(mail && pwd),
+                    email: mail ? mail.value : '',
+                    pwdLen: pwd ? pwd.value.length : 0
+                };
+            })
+            """
+            res = await eval_page(page, js, [email, password])
+            print(f"🔎 JS 重填结果: {res}")
+            if not (res and res.get("ok") and res.get("email") == email):
+                return False
+
+        if await pwd_loc.input_value() != password:
+            # 再次用 Playwright 填密码
+            await pwd_loc.fill("")
+            await pwd_loc.fill(password)
+
+        print("✅ 已填账号密码并校验通过")
+        return True
+    except Exception as e:
+        print(f"⚠️ 填表异常: {e}")
+        return False
+
+
+async def _get_submit_button(page: Page):
+    selectors = [
+        'button[type="submit"]',
+        'button:has-text("Sign in")',
+        'button:has-text("Login")',
+        'button:has-text("Log in")',
+        'button:has-text("登录")',
+        'input[type="submit"]',
+    ]
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            if await loc.count() > 0 and await loc.is_visible():
+                return loc
+        except Exception:
+            continue
+    return None
+
+
+async def _click_sign_in(page: Page) -> bool:
+    btn = await _get_submit_button(page)
+    if btn is not None:
+        try:
+            await btn.scroll_into_view_if_needed()
+            await btn.click(timeout=5000)
+            print("✅ 已点击 Sign in")
+            return True
+        except Exception as e:
+            print(f"⚠️ 点击 Sign in 异常: {e}")
+    try:
+        await page.keyboard.press("Enter")
+        print("⌨️ 回车提交")
+        return True
+    except Exception:
+        return False
 
 
 # ---------- 登录流程 ----------
@@ -228,7 +524,6 @@ async def login(page: Page) -> bool:
     await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     await asyncio.sleep(4)
 
-    # 等待密码框出现
     for i in range(30):
         if await page.locator('input[type="password"]').count() > 0:
             print(f"✅ 密码框出现（{i + 1}s）")
@@ -238,65 +533,71 @@ async def login(page: Page) -> bool:
         await shot(page, "login_wait.png", "⚠️ 等待登录表单超时")
         return False
 
-    # 填表
     if not await fill_login_form(page, EMAIL, PASSWORD):
         await shot(page, "login_no_form.png", "❌ 填表失败")
         return False
-    print("✅ 已填账号密码")
-    await asyncio.sleep(2)
 
-    # 检查并过盾
-    if await Solver.is_challenge_present(page, backend="patchright"):
-        if not await handle_turnstile(page):
-            await shot(page, "login_turnstile_fail.png", "❌ 登录页 Turnstile 失败")
+    await asyncio.sleep(1.5)
+
+    # 过盾并拿到 token
+    token = ""
+    if await _is_turnstile_present(page):
+        token = await handle_turnstile(page)
+        if not token:
+            await shot(page, "login_turnstile_fail.png", "❌ 未获取到 Turnstile token")
             return False
     else:
-        print("ℹ️ 当前未检测到 Turnstile 挑战")
+        print("ℹ️ 登录页初始无 Turnstile")
 
-    # 提交前确认 token 存在且有效（在页面主世界读取）
-    try:
-        token_len = await page.evaluate(
-            """() => {
-                const i = document.querySelector('input[name="cf-turnstile-response"]');
-                return i && i.value ? String(i.value).length : 0;
-            }""",
-            isolated_context=False,
-        )
-        print(f"🔑 提交前 Turnstile token 长度: {token_len}")
-    except Exception:
-        pass
-
-    # 真实点击提交按钮
     print("🖱️ 提交登录...")
-    submit_btn = page.locator('button[type="submit"], button:has-text("Sign in"), button:has-text("Login")').first
-    if await submit_btn.count() > 0:
-        await submit_btn.click()
-        print("✅ 已点击 Sign in")
-    else:
-        await page.keyboard.press("Enter")
-        print("⌨️ 回车提交")
-
+    await _click_sign_in(page)
     await asyncio.sleep(3)
 
-    # 提交后可能再次出现 Turnstile
-    if await Solver.is_challenge_present(page, backend="patchright"):
-        print("🔐 提交后再次出现 Turnstile，处理中...")
-        if not await handle_turnstile(page):
-            await shot(page, "login_turnstile_after_submit.png", "❌ 提交后 Turnstile 失败")
-            return False
-        # 再次真实点击提交
-        await submit_btn.click()
-        await asyncio.sleep(2)
+    # 提交后处理：可能再次出现 Turnstile / 按钮卡住
+    for retry in range(1, 4):
+        url = page.url.lower()
+        if "/auth/login" not in url:
+            break
 
-    # 等待登录成功
+        has_ts = await _is_turnstile_present(page)
+        cur_token = await wait_for_turnstile_token(page, timeout=2)
+
+        if has_ts and (not cur_token or len(cur_token) <= 20):
+            print(f"🔐 提交后第 {retry} 次处理 Turnstile...")
+            token = await handle_turnstile(page)
+            if not token:
+                print("⚠️ 仍未拿到 token，刷新登录页重试")
+                await page.reload(wait_until="domcontentloaded")
+                await asyncio.sleep(4)
+                if await page.locator('input[type="password"]').count() == 0:
+                    continue
+                await fill_login_form(page, EMAIL, PASSWORD)
+                token = await handle_turnstile(page)
+
+            if token:
+                await inject_turnstile_token(page, token)
+                print("🖱️ token 就绪，再次提交...")
+                await _click_sign_in(page)
+                await asyncio.sleep(3)
+            else:
+                await shot(page, f"login_ts_retry_{retry}.png", f"❌ 第{retry}次无 token")
+        else:
+            # token 可能有，但没提交成功，再点一次
+            if cur_token and len(cur_token) > 20:
+                await inject_turnstile_token(page, cur_token)
+                await _click_sign_in(page)
+                await asyncio.sleep(3)
+            else:
+                await asyncio.sleep(2)
+
     print("⏳ 等待登录成功...")
     for _ in range(30):
         await asyncio.sleep(1)
         url = page.url.lower()
-        body_text = await page.evaluate(
-            "document.body ? document.body.innerText.toLowerCase() : ''",
-            isolated_context=False,
-        )
+        body_text = (await eval_page(
+            page,
+            "(() => (document.body && document.body.innerText) || '')()"
+        ) or "").lower()
 
         if any(k in body_text for k in (
             "invalid credentials", "incorrect password",
@@ -307,11 +608,11 @@ async def login(page: Page) -> bool:
             return False
 
         if "/auth/login" in url:
-            # 如果还在登录页，但 token 已 Success，再点一次
             if "success!" in body_text:
-                print("⏳ 盾已 Success，再次点击提交...")
-                if await submit_btn.count() > 0:
-                    await submit_btn.click()
+                tok = await wait_for_turnstile_token(page, timeout=2)
+                if tok:
+                    await inject_turnstile_token(page, tok)
+                await _click_sign_in(page)
                 await asyncio.sleep(2)
             continue
 
@@ -327,38 +628,17 @@ async def login(page: Page) -> bool:
     return False
 
 
-# ---------- 开机与续期（保持原逻辑，略作适配） ----------
-_CLICK_START_JS = """
-(() => {
-    const nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-    const names = ['Start', 'Power On', '开机', 'Start Server'];
-    for (const el of nodes) {
-        const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-        for (const n of names) {
-            if (t === n || t.toLowerCase() === n.toLowerCase()) {
-                const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                    el.click();
-                    return t || n;
-                }
-            }
-        }
-    }
-    return null;
-})()
-"""
-
-
+# ---------- 开机 ----------
 async def check_and_power_on(page: Page) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
     await asyncio.sleep(5)
     await shot(page, "server_page.png", "🖥️ 服务器 Overview", push=False)
 
-    body = await page.evaluate(
-        "document.body ? document.body.innerText.toLowerCase() : ''",
-        isolated_context=False,
-    )
+    body = (await eval_page(
+        page,
+        "(() => (document.body && document.body.innerText) || '')()"
+    ) or "").lower()
     offline = any(k in body for k in ("offline", "stopped", "installing", "离线"))
     online = any(k in body for k in ("online", "running", "starting", "在线"))
     print(f"状态启发式 online={online} offline={offline}")
@@ -367,8 +647,27 @@ async def check_and_power_on(page: Page) -> None:
         print("✅ 在线，跳过开机")
         return
 
+    js_click = """
+    (() => {
+        const names = ['Start', 'Power On', '开机', 'Start Server'];
+        const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+        for (const el of els) {
+            const t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+            for (const n of names) {
+                if (t === n || t.toLowerCase() === n.toLowerCase()) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                        el.click();
+                        return t || n;
+                    }
+                }
+            }
+        }
+        return null;
+    })()
+    """
     try:
-        name = await page.evaluate(_CLICK_START_JS, isolated_context=False)
+        name = await eval_page(page, js_click)
         if name:
             print(f"✅ 开机: {name}")
             await asyncio.sleep(6)
@@ -395,6 +694,7 @@ async def check_and_power_on(page: Page) -> None:
     await shot(page, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
+# ---------- 续期 ----------
 _FIND_RENEW_JS = """
 (() => {
     function visible(el) {
@@ -458,7 +758,7 @@ _CLICK_CONFIRM_JS = """
         if (r.width === 0 || r.height === 0) continue;
         if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
         const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        if (words.includes(t)) {
+        if (words.includes(t) || /^add\\s+\\d+\\s+days?$/i.test(t)) {
             el.click();
             return { clicked: true, text: t };
         }
@@ -481,7 +781,7 @@ async def do_renew(page: Page) -> bool:
     await shot(page, "renew_overview_before.png", "📄 续期前概览页", push=False)
 
     try:
-        info = await page.evaluate(_FIND_RENEW_JS, isolated_context=False)
+        info = await eval_page(page, _FIND_RENEW_JS)
         print(f"🔍 Renew 按钮检测: {info}")
     except Exception as e:
         print(f"⚠️ 检测 Renew 按钮失败: {e}")
@@ -499,7 +799,7 @@ async def do_renew(page: Page) -> bool:
         return False
 
     print("🖱️ 点击 Renew 按钮...")
-    clicked = await page.evaluate(_CLICK_RENEW_JS, isolated_context=False)
+    clicked = await eval_page(page, _CLICK_RENEW_JS)
     print(f"  · JS 点击结果: {clicked}")
 
     if not clicked or not clicked.get("clicked"):
@@ -509,13 +809,16 @@ async def do_renew(page: Page) -> bool:
 
     await asyncio.sleep(2.5)
 
-    if await Solver.is_challenge_present(page, backend="patchright"):
+    if await _is_turnstile_present(page):
         print("🔐 续期点击后触发 Turnstile，处理中...")
-        if not await handle_turnstile(page):
+        token = await handle_turnstile(page)
+        if token:
+            await inject_turnstile_token(page, token)
+        else:
             print("⚠️ 续期 Turnstile 未通过，但继续检查确认弹窗/结果")
 
-    for _ in range(2):
-        res = await page.evaluate(_CLICK_CONFIRM_JS, isolated_context=False)
+    for _ in range(3):
+        res = await eval_page(page, _CLICK_CONFIRM_JS)
         print(f"  · 确认弹窗点击: {res}")
         if res and res.get("clicked"):
             await asyncio.sleep(3)
@@ -525,13 +828,10 @@ async def do_renew(page: Page) -> bool:
     await asyncio.sleep(5)
     await shot(page, "renew_overview_after.png", "📄 续期后概览页")
 
-    page_text = (
-        await page.evaluate(
-            "document.body ? document.body.innerText.toLowerCase() : ''",
-            isolated_context=False,
-        )
-        or ""
-    ).lower()
+    page_text = (await eval_page(
+        page,
+        "(() => (document.body && document.body.innerText) || '')()"
+    ) or "").lower()
     success_keywords = [
         "renewed", "extended", "续期成功", "已续期",
         "renewal successful", "successfully renewed",
@@ -542,7 +842,7 @@ async def do_renew(page: Page) -> bool:
         return True
 
     try:
-        after_info = await page.evaluate(_FIND_RENEW_JS, isolated_context=False)
+        after_info = await eval_page(page, _FIND_RENEW_JS)
         print(f"🔍 续期后按钮状态: {after_info}")
         if after_info and after_info.get("count") and not after_info.get("enabled"):
             print("✅ Renew 按钮已重新禁用（通常表示续期已完成）。")
@@ -556,9 +856,10 @@ async def do_renew(page: Page) -> bool:
     return False
 
 
+# ---------- 主流程 ----------
 async def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (修复版)")
+    print("  Meowlix FreeGP Auto Renew (Patchright + deflare)")
     print("#" * 36)
 
     if not EMAIL or not PASSWORD:
@@ -584,7 +885,6 @@ async def main() -> None:
         print("🌐 直连")
 
     async with async_playwright() as p:
-        # 遵循 Patchright 最佳实践：不自定义 UA、不设 viewport、不注入 init_script
         browser: Browser = await p.chromium.launch(
             headless=False,
             args=[
@@ -595,7 +895,7 @@ async def main() -> None:
             proxy=proxy,
         )
         context: BrowserContext = await browser.new_context(
-            no_viewport=True,          # 避免固定视口被指纹识别
+            no_viewport=True,
             locale="en-US",
         )
         page: Page = await context.new_page()
