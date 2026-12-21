@@ -24,16 +24,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
           pip install -U pip
-          pip install -r requirements.txt
-          pip install playwright requests
-          playwright install chromium
-          playwright install-deps
+          # 如果 requirements.txt 中仍然写的是 playwright，请改为 patchright
+          # 或者直接在这里显式安装：
+          pip install patchright deflare requests
+          # 如果 requirements.txt 里还有其它依赖，保留这一行
+          [ -f requirements.txt ] && pip install -r requirements.txt || true
+          patchright install chromium
+          patchright install-deps
 
       - name: 启动虚拟显示 (Xvfb)
         run: |
           nohup Xvfb :99 -screen 0 1920x1080x24 -ac -nolisten tcp > /tmp/xvfb.log 2>&1 &
           echo "DISPLAY=:99" >> $GITHUB_ENV
-          # 等待 X socket 就绪
           for i in {1..30}; do
             if [ -S /tmp/.X11-unix/X99 ]; then
               echo "✅ Xvfb 已在 :99 就绪"
