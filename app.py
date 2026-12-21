@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Meowlix FreeGP 自动续期（Cookie 注入版）
-优先使用 SGSESSION Cookie 跳过 Turnstile；失效时回退到常规登录流程。
+Meowlix FreeGP 自动续期（Cookie 注入修复版）
+动态读取 Cookie 名称，严格验证会话有效性，并执行续期。
 """
 
 from __future__ import annotations
@@ -11,23 +11,23 @@ import os
 import time
 import asyncio
 import socket
+import requests
 from typing import Any
 
-import requests
 from patchright.async_api import async_playwright, Page, BrowserContext
 
 # ---------- 配置 ----------
-EMAIL = os.environ.get("EMAIL", "").strip()
-PASSWORD = os.environ.get("PASSWORD", "").strip()
 SERVER_ID = os.environ.get("SERVER_ID", "1161ba23").strip()
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
-COOKIE_SGSESSION = os.environ.get("COOKIE_SGSESSION", "").strip()
+# Cookie 配置：动态名称与值
+COOKIE_NAME = os.environ.get("COOKIE_NAME", "pterodactyl_session").strip()
+COOKIE_VALUE = os.environ.get("COOKIE_VALUE", "").strip()
 
 BASE_URL = "https://freegp.meowlix.cc"
 SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}/overview"
-LOGIN_URL = f"{BASE_URL}/auth/login"
+CLIENT_API_URL = f"{BASE_URL}/api/client"  # 用于验证登录状态
 
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
@@ -38,10 +38,7 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
-    text = (
-        f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n"
-        f"🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
-    )
+    text = f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
     try:
         requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
@@ -64,49 +61,63 @@ async def shot(page: Page, name: str, push: bool = False) -> None:
 
 # ---------- Cookie 注入 ----------
 async def inject_cookie(context: BrowserContext) -> bool:
-    if not COOKIE_SGSESSION:
-        print("ℹ️ 未配置 COOKIE_SGSESSION，将使用常规登录")
+    if not COOKIE_VALUE:
+        print("❌ 未配置 COOKIE_VALUE，无法注入")
         return False
+
+    # 构造 Cookie，domain 使用前导点以覆盖子域名，path 设为根路径
+    cookie = {
+        "name": COOKIE_NAME,
+        "value": COOKIE_VALUE,
+        "domain": ".meowlix.cc",
+        "path": "/",
+        "httpOnly": True,
+        "secure": True,
+        "sameSite": "Lax",
+    }
     try:
-        await context.add_cookies([{
-            "name": "SGSESSION",
-            "value": COOKIE_SGSESSION,
-            "domain": ".meowlix.cc",
-            "path": "/",
-            "httpOnly": True,
-            "secure": True,
-            "sameSite": "Lax",
-        }])
-        print("✅ 已注入 SGSESSION Cookie")
+        await context.add_cookies([cookie])
+        print(f"✅ 已注入 Cookie: {COOKIE_NAME} (domain=.meowlix.cc)")
         return True
     except Exception as e:
         print(f"⚠️ 注入 Cookie 失败: {e}")
         return False
 
 
-# ---------- 登录态验证 ----------
-async def is_logged_in(page: Page) -> bool:
-    """通过访问概览页判断 Cookie 是否有效。"""
+# ---------- 严格验证登录态 ----------
+async def verify_login(page: Page) -> bool:
+    """
+    通过请求 /api/client 接口来验证会话是否有效。
+    返回 200 且非 JSON 错误信息，才算真正登录。
+    """
     try:
-        await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=30000)
-        await asyncio.sleep(3)
+        await page.goto(CLIENT_API_URL, wait_until="domcontentloaded", timeout=30000)
+        await asyncio.sleep(2)
         url = page.url.lower()
+
+        # 如果被重定向到登录页，说明 Cookie 无效
         if "/auth/login" in url:
-            print("❌ Cookie 无效或已过期（被重定向到登录页）")
+            print("❌ Cookie 无效：访问 API 时被重定向到登录页")
             return False
-        body = (await page.evaluate("() => document.body.innerText || ''")).lower()
-        # 已登录的面板会包含控制台/概览相关关键词
-        if any(k in body for k in ("overview", "console", "renew", "start", "server")):
-            print("✅ Cookie 有效，已进入面板")
+
+        # 检查响应内容
+        body = await page.evaluate("() => document.body.innerText || ''")
+        if '"error"' in body.lower() or 'unauthorized' in body.lower():
+            print(f"❌ API 返回错误: {body[:200]}")
+            return False
+
+        if '"data"' in body or 'object' in body.lower():
+            print("✅ Cookie 有效：成功访问 /api/client")
             return True
-        print("⚠️ 页面内容异常，无法确认登录状态")
+
+        print(f"⚠️ API 响应异常，无法确认登录状态: {body[:200]}")
         return False
     except Exception as e:
-        print(f"⚠️ 登录态验证异常: {e}")
+        print(f"⚠️ 验证登录态异常: {e}")
         return False
 
 
-# ---------- 续期核心逻辑 ----------
+# ---------- 续期核心逻辑（保持不变） ----------
 _FIND_RENEW_JS = """
 (() => {
     function visible(el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
@@ -183,7 +194,7 @@ async def do_renew(page: Page) -> bool:
         info = None
 
     if not info or not info.get("count"):
-        print("ℹ️ 未找到 Renew 按钮。可能尚未进入续期窗口（通常为到期前 3 天）[reference:3]。")
+        print("ℹ️ 未找到 Renew 按钮。可能尚未进入续期窗口（通常为到期前 3 天）。")
         send_tg("ℹ️", "未找到续期按钮", f"服务器 {SERVER_ID} 可能未进入续期窗口")
         await shot(page, "renew_no_button.png")
         return False
@@ -223,7 +234,6 @@ async def do_renew(page: Page) -> bool:
         send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期。")
         return True
 
-    # 二次校验：按钮是否重新禁用
     try:
         after_info = await page.evaluate(_FIND_RENEW_JS)
         print(f"🔍 续期后按钮状态: {after_info}")
@@ -242,11 +252,11 @@ async def do_renew(page: Page) -> bool:
 # ---------- 主流程 ----------
 async def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (Cookie 注入版)")
+    print("  Meowlix FreeGP Auto Renew (Cookie 严格验证版)")
     print("#" * 36)
 
-    if not COOKIE_SGSESSION and (not EMAIL or not PASSWORD):
-        print("❌ 请至少配置 COOKIE_SGSESSION，或同时配置 EMAIL + PASSWORD")
+    if not COOKIE_VALUE:
+        print("❌ 请设置 COOKIE_VALUE 环境变量")
         raise SystemExit(1)
 
     proxy = None
@@ -283,22 +293,18 @@ async def main() -> None:
         page = context.pages[0] if context.pages else await context.new_page()
 
         try:
-            # 1. 尝试注入 Cookie 并验证
-            cookie_ok = False
-            if await inject_cookie(context):
-                cookie_ok = await is_logged_in(page)
-
-            # 2. 如果 Cookie 无效，回退到常规登录
-            if not cookie_ok:
-                print("\n⚠️ Cookie 登录未成功，回退到常规登录流程...")
-                # 这里应调用之前验证过的 login(page) 函数
-                # 由于当前重点是 Cookie 方案，回退登录逻辑以占位提示代替
-                print("❌ 回退登录逻辑未在当前版本中启用。")
-                print("请确认 COOKIE_SGSESSION 有效，或在此处接入之前版本的 login() 函数。")
-                await shot(page, "login_failed.png", push=True)
+            # 1. 注入 Cookie
+            if not await inject_cookie(context):
                 raise SystemExit(1)
 
-            # 3. 已登录，执行续期
+            # 2. 严格验证登录态
+            if not await verify_login(page):
+                print("\n❌ Cookie 验证失败，无法继续。")
+                await shot(page, "cookie_invalid.png", push=True)
+                send_tg("❌", "Cookie 无效", f"名称: {COOKIE_NAME} 未被面板认可")
+                raise SystemExit(1)
+
+            # 3. 执行续期
             success = await do_renew(page)
             if success:
                 print("\n✅ 续期流程完成")
