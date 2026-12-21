@@ -14,6 +14,7 @@ import subprocess
 
 import requests
 from seleniumbase import SB
+from selenium.webdriver.common.by import By
 
 # ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
@@ -628,73 +629,142 @@ def check_and_power_on(sb) -> None:
     shot(sb, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
-def do_renew(sb) -> None:
-    print("\n🔄 扫描续期入口...")
-    pages = [
-        SERVER_URL,
-        f"{BASE_URL}/server/{SERVER_ID}",
-        f"{BASE_URL}/",
-        f"{BASE_URL}/account",
-    ]
-    keywords = [
-        "Renew", "Extend", "Claim", "Keep alive", "Add time",
-        "续期", "延长", "领取", "Boost", "Invite",
-    ]
+def do_renew(sb) -> bool:
+    """
+    针对 FreeGP 概览页的精确续期流程。
+    返回 True 表示续期成功，False 表示失败或未到续期窗口。
+    """
+    print(f"\n🔄 前往服务器概览页执行续期: {SERVER_URL}")
+    sb.open(SERVER_URL)
+    time.sleep(4)
 
-    for url in pages:
+    # 1. 检查是否已登录（防止会话过期）
+    url_now = (sb.get_current_url() or "").lower()
+    if "/auth/login" in url_now:
+        print("❌ 会话已过期，请重新登录")
+        shot(sb, "renew_session_expired.png", "❌ 续期时会话过期", push=True)
+        return False
+
+    shot(sb, "renew_overview_before.png", "📄 续期前概览页", push=False)
+
+    # 2. 精确查找 Renew 按钮
+    renew_btn_found = False
+    renew_btn_enabled = False
+    btn = None
+
+    def _is_enabled(el):
         try:
-            print(f"📄 {url}")
-            sb.open(url)
-            time.sleep(4)
-            safe_name = url.rstrip("/").split("/")[-1] or "home"
-            shot(sb, f"scan_{safe_name}.png", f"扫描 {url}", push=False)
-            try:
-                items = sb.execute_script(
-                    """
-                    return Array.from(document.querySelectorAll('button, a, [role="button"]'))
-                      .filter(el => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                      })
-                      .map(el => (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' '))
-                      .filter(t => t && t.length < 80).slice(0, 40);
-                    """
-                )
-                print("🧭 可点击:")
-                for t in items or []:
-                    print(f"   - {t!r}")
-            except Exception:
-                pass
+            dis = el.get_attribute("disabled")
+            if dis is None:
+                return True
+            return str(dis).strip().lower() in ("false", "")
+        except Exception:
+            return False
 
-            for name in keywords:
-                for tag in ("button", "a"):
-                    sel = f'{tag}:contains("{name}")'
-                    try:
-                        if sb.is_element_present(sel):
-                            sb.click(sel)
-                            print(f"✅ 点击: {name}")
-                            time.sleep(3)
-                            handle_turnstile(sb)
-                            for conf in ["Confirm", "OK", "Yes", "Continue", "确认"]:
-                                try:
-                                    csel = f'button:contains("{conf}")'
-                                    if sb.is_element_visible(csel, timeout=1):
-                                        sb.click(csel)
-                                        break
-                                except Exception:
-                                    pass
-                            time.sleep(4)
-                            shot(sb, "after_renew.png", f"✅ 已点 {name}")
-                            send_tg("✅", "续期相关操作", f"{name} @ {url}")
-                            return
-                    except Exception:
-                        continue
+    # 2a. 精确匹配文本为 renew 的 button/a
+    try:
+        xpath_exact = (
+            "//button[normalize-space(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))='renew']"
+            " | //a[normalize-space(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))='renew']"
+        )
+        btn = sb.driver.find_element(By.XPATH, xpath_exact)
+        renew_btn_found = True
+        renew_btn_enabled = _is_enabled(btn)
+        print(f"🔍 找到 Renew 按钮，可用状态: {renew_btn_enabled}")
+    except Exception:
+        print("🔍 未找到文本为 'Renew' 的独立按钮或链接")
+
+    # 2b. 模糊匹配：包含 renew 但不包含 " in "（排除 "Renew in 2 days"）
+    if not renew_btn_found:
+        try:
+            xpath_fuzzy = (
+                "//button[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'renew') "
+                "and not(contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), ' in '))]"
+                " | //a[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'renew') "
+                "and not(contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), ' in '))]"
+            )
+            btn = sb.driver.find_element(By.XPATH, xpath_fuzzy)
+            renew_btn_found = True
+            renew_btn_enabled = _is_enabled(btn)
+            print(f"🔍 通过模糊匹配找到 Renew 元素，可用状态: {renew_btn_enabled}")
+        except Exception:
+            pass
+
+    # 3. 根据按钮状态执行相应操作
+    if not renew_btn_found or btn is None:
+        print("ℹ️ 未找到 Renew 按钮。可能原因：续期窗口尚未开放（需到期前3天），或该服务器续期依赖 Discord Boost/邀请。")
+        send_tg("ℹ️", "未找到续期按钮", f"服务器 {SERVER_ID} 可能尚未进入续期窗口，或需外部方式续期。")
+        shot(sb, "renew_no_button.png", "ℹ️ 未找到 Renew 按钮")
+        return False
+
+    if not renew_btn_enabled:
+        print("⏳ Renew 按钮存在但被禁用。通常意味着尚未进入续期窗口（到期前3天）。")
+        send_tg("⏳", "续期按钮不可用", "尚未进入续期窗口，请于到期前3天内重试。")
+        return False
+
+    # 4. 点击 Renew 按钮
+    print("🖱️ 点击 Renew 按钮...")
+    try:
+        btn.click()
+    except Exception:
+        try:
+            sb.driver.execute_script("arguments[0].click();", btn)
         except Exception as e:
-            print(f"⚠️ {url}: {e}")
+            print(f"❌ 点击 Renew 失败: {e}")
+            shot(sb, "renew_click_fail.png", "❌ 点击 Renew 失败")
+            return False
+    time.sleep(2)
 
-    print("⚠️ 未找到续期按钮")
-    send_tg("ℹ️", "未找到面板内续期按钮", "可能需 Discord 邀请/Boost")
-    shot(sb, "no_renew.png", "ℹ️ 未找到续期按钮")
+    # 5. 处理可能出现的 Turnstile
+    try:
+        if sb.execute_script(_EXISTS_JS) and not _is_solved(sb):
+            print("🔐 检测到 Turnstile，尝试处理...")
+            if not handle_turnstile(sb):
+                print("⚠️ Turnstile 处理失败，但可能不影响已点击的续期请求。继续检查结果。")
+    except Exception as e:
+        print(f"⚠️ Turnstile 检查异常: {e}")
+
+    # 6. 查找并点击确认按钮（常见于模态框）
+    confirm_clicked = False
+    for confirm_text in ["Confirm", "Yes", "Renew", "确认", "确定", "继续"]:
+        try:
+            xpath_confirm = (
+                f"//button[normalize-space(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))='{confirm_text.lower()}']"
+                f" | //a[normalize-space(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))='{confirm_text.lower()}']"
+            )
+            elems = sb.driver.find_elements(By.XPATH, xpath_confirm)
+            for el in elems:
+                try:
+                    if el.is_displayed():
+                        el.click()
+                        confirm_clicked = True
+                        print(f"✅ 点击确认按钮: {confirm_text}")
+                        time.sleep(3)
+                        break
+                except Exception:
+                    continue
+            if confirm_clicked:
+                break
+        except Exception:
+            continue
+
+    if not confirm_clicked:
+        print("ℹ️ 未出现明显的确认弹窗，可能续期操作已直接提交。")
+
+    # 7. 验证续期结果
+    time.sleep(5)
+    shot(sb, "renew_overview_after.png", "📄 续期后概览页")
+
+    page_text = (sb.get_page_source() or "").lower()
+    success_keywords = ["renewed", "extended", "续期成功", "已续期", "renewal successful"]
+    if any(kw in page_text for kw in success_keywords):
+        print("✅ 检测到续期成功提示。")
+        send_tg("✅", "续期成功", f"服务器 {SERVER_ID} 已续期。")
+        return True
+
+    print("⚠️ 未检测到明确成功提示。续期可能已提交但结果不明确，或需要更长的处理时间。")
+    send_tg("⚠️", "续期结果待确认", f"服务器 {SERVER_ID} 续期操作已执行，但未检测到明确成功提示，请手动检查。")
+    return False
 
 
 def main() -> None:
