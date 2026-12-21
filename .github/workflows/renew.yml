@@ -74,10 +74,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           IS_PROXY: ${{ env.IS_PROXY }}
           PROXY_SERVER: ${{ env.PROXY_SERVER }}
-          # Cookie 注入配置
           COOKIE_SGSESSION: ${{ secrets.COOKIE_SGSESSION }}
-          # 可选：如果使用完整的 storage_state
-          # STORAGE_STATE_JSON: ${{ secrets.STORAGE_STATE_JSON }}
 
       - name: 上传截图
         if: always()
