@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-过盾: Patchright + deflare + patchright-turnstile (Peak API) 兜底
+修复: Token 注入后回调触发、隐藏域位置/字段名兼容、提交前校验
 """
 
 from __future__ import annotations
@@ -100,12 +100,12 @@ async def eval_page(page: Page, script: str, arg: Any = None) -> Any:
         return await page.evaluate(script)
 
 
-# ---------- Turnstile 相关 JS ----------
+# ---------- Turnstile 相关 JS（增强版） ----------
 _GET_TOKEN_JS = """
 (() => {
     let val = '';
     const inputs = document.querySelectorAll(
-        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name="g-recaptcha-response"]'
     );
     for (const i of inputs) {
         if (i && i.value && String(i.value).length > val.length) {
@@ -122,29 +122,83 @@ _GET_TOKEN_JS = """
 })()
 """
 
+# 注入 token + 自动触发回调 + 确保隐藏域在 form 内
 _INJECT_TOKEN_JS = """
 ((tk) => {
     let filled = false;
-    const inputs = document.querySelectorAll(
-        'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
-    );
-    for (const el of inputs) {
-        if (tk) el.value = tk;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        filled = true;
-    }
-    const fns = [
-        'turnstileCallback', 'onTurnstileSuccess', 'onTurnstileVerify',
-        'turnstileSuccess', 'cfTurnstileCallback', 'onSuccess'
-    ];
-    for (const name of fns) {
-        if (typeof window[name] === 'function') {
-            try { window[name](tk); } catch(e) {}
+    let callbackTriggered = false;
+    let movedToForm = false;
+
+    // 1. 写入所有可能的隐藏域
+    const names = ['cf-turnstile-response', 'g-recaptcha-response'];
+    for (const name of names) {
+        const inputs = document.querySelectorAll(`input[name="${name}"], textarea[name="${name}"]`);
+        for (const el of inputs) {
+            if (tk) el.value = tk;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            filled = true;
+
+            // 确保隐藏域在 form 内
+            if (!el.closest('form')) {
+                const form = document.querySelector('form');
+                if (form) {
+                    form.appendChild(el);
+                    movedToForm = true;
+                }
+            }
         }
     }
-    return { filled, tokenLen: tk ? tk.length : 0 };
+
+    // 2. 自动发现并触发 data-callback 指定的回调
+    const widget = document.querySelector('[data-callback]');
+    if (widget) {
+        const cbName = widget.getAttribute('data-callback');
+        if (cbName && typeof window[cbName] === 'function') {
+            try { window[cbName](tk); callbackTriggered = true; } catch(e) {}
+        }
+    }
+
+    // 3. 尝试常见的全局回调名（覆盖 React/Vue 的 onVerify/onSuccess）
+    const globalFns = [
+        'turnstileCallback', 'onTurnstileSuccess', 'onTurnstileVerify',
+        'turnstileSuccess', 'cfTurnstileCallback', 'onSuccess',
+        'onVerify', 'turnstileOnSuccess'
+    ];
+    for (const name of globalFns) {
+        if (typeof window[name] === 'function') {
+            try { window[name](tk); callbackTriggered = true; } catch(e) {}
+        }
+    }
+
+    // 4. 派发一个自定义事件，通知框架状态更新
+    try {
+        window.dispatchEvent(new CustomEvent('turnstile:success', { detail: { token: tk } }));
+    } catch(e) {}
+
+    return { filled, callbackTriggered, movedToForm, tokenLen: tk ? tk.length : 0 };
 })
+"""
+
+# 提交前校验：模拟表单序列化，检查 token 是否会被携带
+_VALIDATE_FORM_TOKEN_JS = """
+(() => {
+    const form = document.querySelector('form');
+    if (!form) return { ok: false, reason: 'no-form' };
+
+    const formData = new FormData(form);
+    const cf = formData.get('cf-turnstile-response') || '';
+    const gr = formData.get('g-recaptcha-response') || '';
+    const token = cf || gr;
+
+    return {
+        ok: token.length > 20,
+        cfLen: cf.length,
+        grLen: gr.length,
+        tokenLen: token.length,
+        hasForm: true
+    };
+})()
 """
 
 
@@ -163,20 +217,20 @@ async def wait_for_turnstile_token(page: Page, timeout: int = 15) -> str:
     return ""
 
 
-async def inject_turnstile_token(page: Page, token: str) -> bool:
+async def inject_turnstile_token(page: Page, token: str) -> dict:
     try:
         res = await eval_page(page, _INJECT_TOKEN_JS, token)
         print(f"🧩 注入 token 结果: {res}")
-        return bool(res and res.get("filled"))
+        return res or {}
     except Exception as e:
         print(f"⚠️ 注入 token 异常: {e}")
-        return False
+        return {}
 
 
 async def _is_turnstile_present(page: Page) -> bool:
     js = """
     (() => {
-        if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
+        if (document.querySelector('input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]')) return true;
         if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
         for (const f of document.querySelectorAll('iframe')) {
             const s = f.src || '';
@@ -241,7 +295,10 @@ async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
             )
             if token and len(token) > 20:
                 print(f"✅ 求解器返回 token，长度: {len(token)}")
-                await inject_turnstile_token(page, token)
+                # 注入 token 并触发回调（方案三核心）
+                inject_res = await inject_turnstile_token(page, token)
+                if not inject_res.get("callbackTriggered"):
+                    print("⚠️ 注入后未触发到已知回调，可能需要额外检查页面框架")
                 await asyncio.sleep(1.5)
                 return token
             else:
@@ -353,6 +410,14 @@ async def _click_sign_in(page: Page) -> bool:
     if btn is not None:
         try:
             await btn.scroll_into_view_if_needed()
+            # 检查按钮是否被禁用
+            disabled = await btn.is_disabled()
+            if disabled:
+                print("⚠️ 提交按钮当前为禁用状态，等待前端状态更新...")
+                await asyncio.sleep(2)
+                disabled = await btn.is_disabled()
+                if disabled:
+                    print("❌ 提交按钮仍为禁用，强制点击可能无效")
             await btn.click(timeout=5000)
             print("✅ 已点击 Sign in")
             return True
@@ -369,7 +434,6 @@ async def _click_sign_in(page: Page) -> bool:
 # ---------- 登录流程 ----------
 async def login(page: Page) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
-    # 关键：在 goto 之前调用 watch_turnstile，记录 turnstile.render() 的回调
     try:
         await watch_turnstile(page)
         print("👀 watch_turnstile 已注入")
@@ -402,6 +466,21 @@ async def login(page: Page) -> bool:
             return False
     else:
         print("ℹ️ 登录页初始无 Turnstile")
+
+    # 提交前校验：确认 token 会随表单一起提交
+    print("🔍 提交前校验表单 token 携带...")
+    try:
+        form_check = await eval_page(page, _VALIDATE_FORM_TOKEN_JS)
+        print(f"  · 表单校验: {form_check}")
+        if not form_check or not form_check.get("ok"):
+            print("⚠️ 表单校验未通过，token 可能不在 form 内或字段名不匹配，尝试重新注入...")
+            if token:
+                await inject_turnstile_token(page, token)
+                await asyncio.sleep(1)
+                form_check = await eval_page(page, _VALIDATE_FORM_TOKEN_JS)
+                print(f"  · 重新注入后校验: {form_check}")
+    except Exception as e:
+        print(f"  · 表单校验异常: {e}")
 
     print("🖱️ 提交登录...")
     await _click_sign_in(page)
@@ -465,7 +544,7 @@ async def login(page: Page) -> bool:
     return False
 
 
-# ---------- 开机与续期 ----------
+# ---------- 开机与续期（保持原有逻辑） ----------
 async def check_and_power_on(page: Page) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
@@ -667,7 +746,7 @@ async def do_renew(page: Page) -> bool:
 # ---------- 主流程 ----------
 async def main() -> None:
     print("#" * 36)
-    print("  Meowlix FreeGP Auto Renew (Patchright + deflare + patchright-turnstile)")
+    print("  Meowlix FreeGP Auto Renew (Patchright + deflare + Token回调修复)")
     print("#" * 36)
 
     if not EMAIL or not PASSWORD:
