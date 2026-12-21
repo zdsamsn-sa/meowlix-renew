@@ -51,6 +51,7 @@ jobs:
 
       - name: 运行续期
         env:
+          DISPLAY: ":99"
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
