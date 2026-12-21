@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期
-修复: 持久化上下文 + deflare 点击 + patchright-turnstile 求解器兜底注入
+修复: patchright-turnstile 正确安装 + watch_turnstile 回调捕获
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any
 import requests
 from patchright.async_api import async_playwright, Page, BrowserContext
 from deflare import Solver
-from patchright_turnstile import solve_turnstile
+from patchright_turnstile import solve_turnstile, watch_turnstile
 
 # ---------- 配置 ----------
 EMAIL = os.environ.get("EMAIL", "").strip()
@@ -242,7 +242,6 @@ async def handle_turnstile(page: Page, max_attempts: int = 3) -> str:
             )
             if token and len(token) > 20:
                 print(f"✅ 求解器返回 token，长度: {len(token)}")
-                # 必须以 isolated_context=False 注入并触发回调
                 await inject_turnstile_token(page, token)
                 await asyncio.sleep(1.5)
                 return token
@@ -371,6 +370,13 @@ async def _click_sign_in(page: Page) -> bool:
 # ---------- 登录流程 ----------
 async def login(page: Page) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
+    # 关键：在 goto 之前调用 watch_turnstile，记录 turnstile.render() 的回调
+    try:
+        await watch_turnstile(page)
+        print("👀 watch_turnstile 已注入")
+    except Exception as e:
+        print(f"⚠️ watch_turnstile 注入异常: {e}")
+
     await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     await asyncio.sleep(4)
 
@@ -461,7 +467,7 @@ async def login(page: Page) -> bool:
     return False
 
 
-# ---------- 开机与续期（保持原有逻辑，略） ----------
+# ---------- 开机与续期（保持原有逻辑） ----------
 async def check_and_power_on(page: Page) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     await page.goto(SERVER_URL, wait_until="domcontentloaded", timeout=60000)
@@ -689,7 +695,6 @@ async def main() -> None:
         print("🌐 直连")
 
     async with async_playwright() as p:
-        # 使用持久化上下文，避免每次全新指纹被 Turnstile 拒绝
         context = await p.chromium.launch_persistent_context(
             user_data_dir="./patchright_profile",
             headless=False,
@@ -732,4 +737,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
