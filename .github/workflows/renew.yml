@@ -66,15 +66,15 @@ jobs:
 
       - name: 运行续期
         run: python app.py
-        env:
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
+         env:
           SERVER_ID: ${{ secrets.SERVER_ID }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           IS_PROXY: ${{ env.IS_PROXY }}
           PROXY_SERVER: ${{ env.PROXY_SERVER }}
-          COOKIE_SGSESSION: ${{ secrets.COOKIE_SGSESSION }}
+          # 新的 Cookie 配置
+          COOKIE_NAME: ${{ secrets.COOKIE_NAME }}    # 例如 pterodactyl_session
+          COOKIE_VALUE: ${{ secrets.COOKIE_VALUE }}  # 从浏览器复制的完整值
 
       - name: 上传截图
         if: always()
